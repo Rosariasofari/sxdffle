@@ -1837,6 +1837,10 @@ fn render_thread(
     let mut last_present = Instant::now() - Duration::from_secs(1);
     // 0.261204：上一次渲染时的逻辑帧号（渲染策略 1 用）。
     let mut last_logic_frames = 0usize;
+    // 0.261213：GC 速率控制器状态（净增长对象/秒 + 上次采样点）。
+    let mut gc_rate_at = Instant::now();
+    let mut gc_rate_objs = 0usize;
+    let mut gc_rate_per_sec = 0.0f64;
     // 0.261206：**时间预算调度器**。所有维护性工作（GC 切片）都从这里领预算，
     // 不再各自拿一个固定的「每 250ms / 每次 20 万对象」。
     let mut sched = crate::sched::Sched::new();
@@ -2101,16 +2105,39 @@ fn render_thread(
             }
             {
                 let (c, _) = p.gc_stats();
-                // 0.261209：**两档额度，按欠账程度给**。
+                // 0.261213：**按「净增长速率」给额度，不再按绝对堆大小分档**。
                 //
-                // 0.261208 只有一档（每帧 ≤3ms），结果是战报里对象从 586 万涨到 1805 万，
-                // RSS 5.0GB（0.261207 同账号只有 3.8GB）—— 收集速度追不上分配速度。
-                // 现在：堆没超标时只做维护（3ms），一旦超过 600 万就切到「追账档」16ms，
-                // 直到回落到 300 万以下为止。这仍是预算，只是允许透支。
-                let over = c > 3_000_000;
-                let heavy = c > 6_000_000;
-                let allowance = if heavy { 16_000 } else if over { 8_000 } else { 3_000 };
-                let want = heavy || pump_loading || (over && gc_pump_dry < 2);
+                // 前面两版的教训：
+                //   208 固定 3ms      → 追不上分配，堆涨到 1805 万；
+                //   209 三档 3/8/16ms → 一旦超过 600 万就给 16ms，结果堆**稳定卡在 600 万上下**
+                //                       （阈值本身变成了新的平衡点，实测末态 660 万 vs 207 的 183 万）。
+                //
+                // 根本原因：用「绝对水位」当误差项，控制器只会在阈值附近收敛。
+                // 正确做法是让**收集速率跟着分配速率走**：
+                //
+                //   净增长 = (对象数增量) / 经过时间
+                //   本帧至少要收掉 1.5 倍的净增长（留 50% 余量把存量也慢慢压下去）
+                //   额度 = 每秒要收的对象数 ÷ 帧率 × 单价
+                //
+                // 于是「分配快 → 收得多」「分配停 → 收得少」，没有魔法阈值。
+                // 每 500ms 更新一次速率（太频繁会被单帧噪声带偏）。
+                let now_i = Instant::now();
+                if now_i.duration_since(gc_rate_at) >= Duration::from_millis(500) {
+                    let dt = now_i.duration_since(gc_rate_at).as_secs_f64().max(0.05);
+                    let delta = c as f64 - gc_rate_objs as f64;
+                    gc_rate_per_sec = delta / dt; // 正 = 在涨；负 = 在缩
+                    gc_rate_objs = c;
+                    gc_rate_at = now_i;
+                }
+                // 余量 1.5；净增长为负时只做维护。
+                let need_per_sec = (gc_rate_per_sec * 1.5).max(0.0);
+                let frame_secs = ((tick_us + last_render_us) as f64 / 1e6).clamp(0.004, 0.2);
+                let need_objs = need_per_sec * frame_secs;
+                let ns_per_obj = sched.gc_ns_per_obj().max(30) as f64;
+                // 额度 = 需要处理的对象数 × 单价；夹在 [300µs, 16ms]。
+                let allowance = ((need_objs * ns_per_obj / 1000.0) as u64).clamp(300, 16_000);
+                // 加载期或不平衡时仍要动手；纯稳态且有富余时可以只做最小维护。
+                let want = pump_loading || gc_rate_per_sec > 0.0 || c > gc_pump_floor;
                 if want && c > gc_pump_floor {
                     let slice = sched.gc_slice_objs(allowance);
                     let t_pump = Instant::now();
@@ -4236,8 +4263,12 @@ fn render_thread(
                     let mut p = player.lock().unwrap();
                     let mut total_before = count;
                     let mut total_after = count;
-                    // 0.261209：同样按欠账给额度（这一档和每帧的泵共用同一个规则）。
-                    let allowance = if count > 6_000_000 { 16_000 } else { 3_000 };
+                    // 0.261213：和每帧的泵用同一个「按净增长速率」算出来的额度，
+                    // 不再各自维护一套水位（那样两套阈值会互相打架）。
+                    let allowance = ((gc_rate_per_sec.max(0.0) * 1.5 * 0.05) as f64
+                        * sched.gc_ns_per_obj().max(30) as f64
+                        / 1000.0) as u64;
+                    let allowance = allowance.clamp(300, 16_000);
                     let slice = sched.gc_slice_objs(allowance);
                     let (b, a) = p.pump_gc(slice);
                     let us = t0.elapsed().as_micros().max(1) as u64;

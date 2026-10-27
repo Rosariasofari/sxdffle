@@ -1,0 +1,7 @@
+﻿# 构建产物（体积大、可重建）
+sxdffle/target/
+sxdffle/app/build/
+sxdffle/.gradle/
+sxdffle/.kotlin/
+**/*.rs.bk
+*.log

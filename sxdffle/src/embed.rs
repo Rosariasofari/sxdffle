@@ -1837,6 +1837,9 @@ fn render_thread(
     let mut last_present = Instant::now() - Duration::from_secs(1);
     // 0.261204：上一次渲染时的逻辑帧号（渲染策略 1 用）。
     let mut last_logic_frames = 0usize;
+    // 0.261214：切片进度跟踪 —— 连续多少轮切片没能让堆变小。
+    let mut gc_no_progress = 0u32;
+    let mut gc_best = usize::MAX;
     // 0.261213：GC 速率控制器状态（净增长对象/秒 + 上次采样点）。
     let mut gc_rate_at = Instant::now();
     let mut gc_rate_objs = 0usize;
@@ -2153,6 +2156,36 @@ fn render_thread(
                         }
                     } else {
                         gc_pump_dry = 0;
+                    }
+                    // 0.261214：**切片永远凑不满一轮**。
+                    //
+                    // 213 的日志：战报期堆停在 1342 万整整 10 分钟，而切片明细是
+                    // `1583320 → 1583320`（一个都没减）。这不是「GC 偷懒」，
+                    // 是「已死但还没被 sweep 的对象」堆在堆里 ——
+                    // 增量回收需要连续 N 次调用才能走完一轮标记-清除，
+                    // 而我们的调用节奏永远走不完。
+                    //
+                    // 207 之所以能把堆压回 180 万，靠的是每 20 秒的整堆 force_full_gc。
+                    // 这里补上「兜底」：连续 8 轮切片都没让堆变小、且堆确实偏大时，
+                    // 补一次整堆 GC。代价是一次几百毫秒到 1.5 秒的停顿，
+                    // 但只在「堆已经失控」时发生，而不是每个周期都发生。
+                    if c < gc_best {
+                        gc_best = c;
+                        gc_no_progress = 0;
+                    } else {
+                        gc_no_progress = gc_no_progress.saturating_add(1);
+                    }
+                    if gc_no_progress >= 8 && c > 2_000_000 {
+                        let (fb, fa) = p.force_full_gc();
+                        log::info!(
+                            "SXDffle embed: GC 补整堆 {} → {}（切片连续 {} 轮无进展 · 堆 {} 万）",
+                            fb,
+                            fa,
+                            gc_no_progress,
+                            c / 10000
+                        );
+                        gc_no_progress = 0;
+                        gc_best = fa;
                     }
                     // SXDffle：一轮 GC 真回收掉大量对象，说明刚才刚发生过大批释放 ——
                     // 此刻 mimalloc 手里必然多出一堆空闲页，是归还的最佳时机。

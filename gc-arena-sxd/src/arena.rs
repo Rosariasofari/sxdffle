@@ -264,6 +264,28 @@ where
         self.context.metrics()
     }
 
+    /// SXDffle 0.261215：**当前回收周期的相位码**。
+    ///
+    /// 0 = 休眠（一轮已结束）· 1 = 标记中 · 2 = 标记完成 · 3 = 清扫中。
+    ///
+    /// 宿主用它来保证「一轮一定能走完」：只要不是 0，就继续给切片，
+    /// 而不是像过去那样靠「切片几次都没进展」猜，再整堆兜底（一停 1~5 秒）。
+    #[inline]
+    pub fn cycle_phase_code(&self) -> u8 {
+        match self.context.phase() {
+            Phase::Sleep => 0,
+            Phase::Mark => {
+                if self.context.gray_remaining() {
+                    1
+                } else {
+                    2
+                }
+            }
+            Phase::Sweep => 3,
+            Phase::Drop => 4,
+        }
+    }
+
     #[inline]
     pub fn collection_phase(&self) -> CollectionPhase {
         match self.context.phase() {

@@ -2878,6 +2878,20 @@ impl Player {
         crate::bitmap::bitmap_data::gpu_copy_released()
     }
 
+    /// SXDffle 0.261215：**当前 GC 周期走到哪了**。
+    ///
+    /// 0 = Sleeping（上一轮已结束）· 1 = Marking（还在标记）· 2 = Marked · 3 = Sweeping。
+    ///
+    /// 为什么需要它：增量回收要连续多次调用才能走完一轮，过去的宿主只能靠「切片几次都没进展」
+    /// 猜，然后整堆兜底（一停 1~5 秒）。有了这个数，宿主只要看到 phase != 0 就继续给切片，
+    /// **保证一轮一定走完**，而不是靠撞运气。
+    pub fn gc_phase(&self) -> u8 {
+        let Ok(arena) = self.gc_arena.try_borrow() else {
+            return 255;
+        };
+        arena.cycle_phase_code()
+    }
+
     /// SXDffle：取出并清零 AVM2 指令热点计数（每 64 条采样一次）。
     pub fn avm2_opstats() -> Vec<(String, u64, u64)> {
         crate::avm2::opstats::take()

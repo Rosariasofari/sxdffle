@@ -1839,6 +1839,7 @@ fn render_thread(
     let mut last_logic_frames = 0usize;
     // 0.261214：切片进度跟踪 —— 连续多少轮切片没能让堆变小。
     let mut gc_no_progress = 0u32;
+    let mut gc_last_phase = 0u8;
     let mut gc_best = usize::MAX;
     // 0.261213：GC 速率控制器状态（净增长对象/秒 + 上次采样点）。
     let mut gc_rate_at = Instant::now();
@@ -2137,10 +2138,23 @@ fn render_thread(
                 let frame_secs = ((tick_us + last_render_us) as f64 / 1e6).clamp(0.004, 0.2);
                 let need_objs = need_per_sec * frame_secs;
                 let ns_per_obj = sched.gc_ns_per_obj().max(30) as f64;
+                // 0.261215：**先看引擎的周期相位**，再决定额度。
+                //
+                // `gc_phase`：0=Sleeping（一轮已结束）1=Marking 2=Marked 3=Sweeping。
+                // 只要不是 0，说明上一轮还没走完 —— 必须继续给切片，否则那半轮标记
+                // 会被不断新增的分配稀释，最后只能靠整堆兜底（一停 1~5 秒）。
+                let phase = p.gc_phase();
+                let mid_cycle = phase != 0 && phase != 255;
                 // 额度 = 需要处理的对象数 × 单价；夹在 [300µs, 16ms]。
-                let allowance = ((need_objs * ns_per_obj / 1000.0) as u64).clamp(300, 16_000);
-                // 加载期或不平衡时仍要动手；纯稳态且有富余时可以只做最小维护。
-                let want = pump_loading || gc_rate_per_sec > 0.0 || c > gc_pump_floor;
+                let rate_allowance = ((need_objs * ns_per_obj / 1000.0) as u64).clamp(300, 16_000);
+                // 周期没走完时给满（最多 12ms），保证它能在几帧内收尾。
+                let allowance = if mid_cycle { 12_000 } else { rate_allowance };
+                // 加载期 / 周期没走完 / 在增长 / 堆偏大 → 都要动手。
+                let want = mid_cycle || pump_loading || gc_rate_per_sec > 0.0 || c > gc_pump_floor;
+                if mid_cycle && phase != gc_last_phase {
+                    log::info!("SXDffle embed: GC 周期进行中 phase={} 堆 {} 万", phase, c / 10000);
+                }
+                gc_last_phase = phase;
                 if want && c > gc_pump_floor {
                     let slice = sched.gc_slice_objs(allowance);
                     let t_pump = Instant::now();

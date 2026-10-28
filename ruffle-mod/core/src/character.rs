@@ -134,6 +134,25 @@ impl<'gc> BitmapCharacter<'gc> {
     pub fn has_texture(&self) -> bool {
         self.handle.borrow().is_some()
     }
+
+    /// SXDffle 0.261222：**无条件撤下这张纹理**（不看 idle）。
+    ///
+    /// 用途：整部电影已经判冷（时间轴停了 / 字节没人读），它名下的静态图
+    /// 不管各自最后一次被画是什么时候，都不会再出现了。逐张判 idle 太保守 ——
+    /// 实测撤下的 2,000~3,000 张里，很多是「几分钟前画过一次」的残留。
+    ///
+    /// 安全性与 `release_texture_if_idle` 完全相同：`compressed` 还在，
+    /// 下次画到会重新解码上传（几毫秒）。
+    pub fn release_texture(&self) -> bool {
+        let mut g = self.handle.borrow_mut();
+        if g.is_some() {
+            *g = None;
+            crate::bitmap::bitmap_data::note_art_texture_free(self.tex_bytes.replace(0));
+            true
+        } else {
+            false
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

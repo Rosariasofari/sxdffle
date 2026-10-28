@@ -815,6 +815,48 @@ impl<'gc> Library<'gc> {
         (freed, left)
     }
 
+    /// SXDffle 0.261222：**撤下「整部电影已冷」的静态图纹理**。
+    ///
+    /// 与 `release_stale_textures` 的区别：那条按「每张图各自的 idle」判，
+    /// 而战报里 3,000+ 张图彼此交织，总有几张「几分钟前画过一次」，
+    /// 于是整批永远撤不干净（实测仍持有 400~600 张）。
+    ///
+    /// 这条按「这部电影本身冷不冷」判：时间轴停了 / 字节没人读 → 整部冷，
+    /// 名下所有静态图纹理一次撤光。安全性不变：`compressed` 还在，
+    /// 下次画到重新解码上传。
+    ///
+    /// 返回 `(撤下张数, 仍持有张数)`。
+    pub fn release_cold_movie_textures(&self, movie_idle: u32) -> (usize, usize) {
+        let now = SwfMovieData::now_secs();
+        let mut freed = 0usize;
+        let mut left = 0usize;
+        for movie in self.movie_libraries.known_movies() {
+            let Some(lib) = self.movie_libraries.get(movie) else {
+                continue;
+            };
+            let la = movie.last_active_secs();
+            let lu = movie.last_store_use_secs();
+            let last = match (la, lu) {
+                (0, x) => x,
+                (x, 0) => x,
+                (a, b) => a.min(b),
+            };
+            let cold = last > 0 && now.saturating_sub(last) >= movie_idle;
+            for c in lib.characters.values() {
+                if let Character::Bitmap(b) = c {
+                    if cold {
+                        if b.release_texture() {
+                            freed += 1;
+                        }
+                    } else if b.has_texture() {
+                        left += 1;
+                    }
+                }
+            }
+        }
+        (freed, left)
+    }
+
     /// SXDffle 0.261177：库内容盘点。
     ///
     /// 返回 `(库数, 角色数, 位图数, 位图压缩字节, 字体数, 声音数, 影片剪辑数, 图形数)`。

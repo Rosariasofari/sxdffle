@@ -4016,6 +4016,31 @@ fn render_thread(
                     if advancing {
                         LAST_SWEEP_FRAME.store(cur_frame, Ordering::Relaxed);
                     }
+                    // 0.261222：**先按「整部电影冷不冷」撤一批**。
+                    //
+                    // 逐张判 idle 的问题：战报里 3,000+ 张图彼此交织，总有几张
+                    // 「几分钟前画过一次」，于是整批永远撤不干净（实测仍持有 400~600 张）。
+                    // 改成先看这部电影的时间轴/字节有没有停下来。
+                    if advancing {
+                        let cold_idle = 30u32;
+                        let r = player
+                            .try_lock()
+                            .ok()
+                            .map(|mut p| p.release_cold_movie_textures(cold_idle));
+                        if let Some((cn, cleft)) = r {
+                            if cn > 0 {
+                                let (after, _) = ruffle_render_wgpu::texture_gpu_stats();
+                                log::info!(
+                                    "SXDffle embed: 撤下冷片纹理 {} 张（片冷 {}s · 热片仍持有 {} 张）· GPU 纹理 {}MB → {}MB",
+                                    cn,
+                                    cold_idle,
+                                    cleft,
+                                    cur_tex / (1024 * 1024),
+                                    after / (1024 * 1024)
+                                );
+                            }
+                        }
+                    }
                     if floor > 0 && cur_tex >= floor && advancing {
                         // 这里在监控线程里：拿不到锁就跳过，不能阻塞渲染。
                         let released = player

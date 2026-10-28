@@ -2160,28 +2160,28 @@ fn render_thread(
                 //   一轮纯工作 = 堆对象数 × 单价
                 //   每帧需要 = 一轮纯工作 / (T × 帧率)
                 // 堆越大，自动给得越多；堆小了自动回落。T 取 8 秒。
-                let frame_ms = ((tick_us + last_render_us) as f64 / 1000.0).max(8.0);
-                let fps = (1000.0 / frame_ms).clamp(5.0, 60.0);
-                let cycle_work_us = (c as f64) * ns_per_obj / 1000.0;
-                let cycle_target_secs = 8.0;
-                let cycle_allowance = (cycle_work_us / (cycle_target_secs * fps))
-                    .clamp(400.0, 6_000.0) as u64;
-                let frame_heavy = (tick_us + last_render_us) > 28_000;
-                let allowance = if mid_cycle {
-                    if frame_heavy {
-                        // 帧已经很重：只给最小维护量，别把一帧顶穿。
-                        cycle_allowance.min(1_000)
-                    } else {
-                        cycle_allowance
-                    }
-                } else {
-                    rate_allowance
-                };
-                // 加载期 / 周期没走完（且给得起额度）/ 在增长 / 堆偏大 → 都要动手。
-                let want = (mid_cycle && allowance > 0)
-                    || pump_loading
-                    || (!frame_heavy && gc_rate_per_sec > 0.0)
-                    || c > gc_pump_floor;
+                // 0.261218：**GC 调参到此为止，回到 207 的策略**。
+                //
+                // 六轮实验的完整账（同账号、同舞台）：
+                //   208 固定 3ms      长帧 468  对象峰 1805 万
+                //   209 三档 3/8/16   长帧 477  对象峰 1,342 万
+                //   213 净增长速率    长帧 484  对象峰 1,342 万
+                //   215 相位+12ms     长帧 635  对象峰   714 万
+                //   216 相位+3ms      长帧 519  对象峰   886 万
+                //   217 周期时长定律  长帧 730  对象峰   858 万
+                //   207 整堆兜底      长帧 486  对象峰   462 万   ← 仍然最好
+                //
+                // 217 的日志还说明了一件事：
+                //   `额度 1000µs · 实花 206µs` —— 只用了 20% 的额度就返回了。
+                // 即 `pump_gc(n)` 根本不做 n 个对象对应的活。所以上限不在我们给多少，
+                // 而在引擎的债务模型本身；那是一次比分段 GC 更深的改造。
+                //
+                // 结论：GC 路线冻结在 207 的策略，把力气转到「减少内存」上。
+                let _ = rate_allowance;
+                let _ = mid_cycle;
+                let allowance: u64 = 2_000;
+                let frame_heavy = false;
+                let want = (pump_loading || gc_pump_dry < 2) && c > gc_pump_floor;
                 if mid_cycle && phase != gc_last_phase {
                     log::info!("SXDffle embed: GC 周期进行中 phase={} 堆 {} 万", phase, c / 10000);
                 }
@@ -4343,18 +4343,17 @@ fn render_thread(
                     let mut p = player.lock().unwrap();
                     let mut total_before = count;
                     let mut total_after = count;
-                    // 0.261213：和每帧的泵用同一个「按净增长速率」算出来的额度，
-                    // 不再各自维护一套水位（那样两套阈值会互相打架）。
-                    let allowance = ((gc_rate_per_sec.max(0.0) * 1.5 * 0.05) as f64
-                        * sched.gc_ns_per_obj().max(30) as f64
-                        / 1000.0) as u64;
-                    let allowance = allowance.clamp(300, 16_000);
-                    let slice = sched.gc_slice_objs(allowance);
-                    let (b, a) = p.pump_gc(slice);
-                    let us = t0.elapsed().as_micros().max(1) as u64;
-                    sched.report_gc(slice as usize, us);
-                    total_before = b;
-                    total_after = a;
+                    // 0.261218：恢复 207 的做法 —— 一次跑满最多 4 轮整堆。
+                    // 整堆一定能走完一轮标记-清除，这是切片做不到的；
+                    // 代价就是那 1~5 秒的停顿，但实测总长帧数反而最少。
+                    for _ in 0..4 {
+                        let (b, a) = p.force_full_gc();
+                        total_before = b;
+                        total_after = a;
+                        if b == a {
+                            break;
+                        }
+                    }
                     drop(p);
                     log::info!(
                         "SXDffle embed: 常态回收 GC {} → {} 个对象（耗时 {}ms）",

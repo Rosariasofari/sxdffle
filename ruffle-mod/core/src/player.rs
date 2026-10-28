@@ -2776,6 +2776,14 @@ impl Player {
         gc_arena::slab_bytes()
     }
 
+    /// SXDffle 0.261221：**slab 占用直方图** `(满/半满/稀疏/极稀疏/空, 字节, 存活对象数)`。
+    ///
+    /// 「极稀疏」（每块 ≤8 个活对象）的块数决定压缩能回收多少 —— 这就是
+    /// 「大块占着零碎空间」到底有多严重的量化答案。
+    pub fn slab_occupancy() -> ([usize; 5], usize, usize) {
+        gc_arena::slab_occupancy()
+    }
+
     /// SXDffle：(slab 峰值, 已归还系统)。
     /// SXDffle：闲置电影整条库回收（根电影白名单）。
     ///

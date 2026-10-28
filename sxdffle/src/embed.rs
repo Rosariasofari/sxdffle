@@ -3209,7 +3209,11 @@ fn render_thread(
                     {
                         let live = ruffle_core::Player::gc_slab_bytes() / (1024 * 1024);
                         if live > 0 {
-                            parts.push(format!("GC slab {}MB（存活）", live));
+                            let (bk, _b, objs) = ruffle_core::Player::slab_occupancy();
+                            parts.push(format!(
+                                "GC slab {}MB（满 {} · 半满 {} · 稀疏 {} · 极稀疏 {} · 空 {} · 存活 {} 个）",
+                                live, bk[0], bk[1], bk[2], bk[3], bk[4], objs
+                            ));
                         }
                     }
                     if !parts.is_empty() {

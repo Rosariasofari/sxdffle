@@ -320,6 +320,7 @@ unsafe fn gc_alloc(layout: Layout) -> *mut u8 {
             (*h)._pad = pad_flag;
             (*h).raw = raw as usize;
         }
+        track_slab(base as *mut SlabHdr);
         SLAB_TOTAL.fetch_add(SLAB_BYTES, Ordering::Relaxed);
         SLAB_LIVE.fetch_add(SLAB_BYTES, Ordering::Relaxed);
         slab.bump = unsafe { base.add(SLAB_HDR) };
@@ -356,6 +357,7 @@ unsafe fn reclaim_slab(slab: &mut SlabClass, hdr: *mut SlabHdr) {
         slab.bump = core::ptr::null_mut();
         slab.end = core::ptr::null_mut();
     }
+    untrack_slab(hdr);
     SLAB_LIVE.fetch_sub(SLAB_BYTES, Ordering::Relaxed);
     SLAB_RECLAIMED.fetch_add(SLAB_BYTES, Ordering::Relaxed);
     let raw = unsafe { (*hdr).raw } as *mut u8;
@@ -403,6 +405,89 @@ unsafe fn gc_dealloc(ptr: *mut u8, layout: Layout) {
         }
     }
     slab_unlock();
+}
+
+// ---------------------------------------------------------------------------
+// SXDffle 0.261221：**slab 占用直方图**
+//
+// 现状：`slab 395MB` 而存活只有 200MB。但 `reclaim_slab` 已经会在整块变空时还给系统，
+// 所以那 195MB 的差额只可能是「每块里还剩几个活对象」——碎片。
+//
+// 问题是：**碎片到什么程度？** 如果 210 块里每块只有 1~8 个活对象，
+// 那么压缩（compaction）能一次性回收 ~200MB；如果大多数块是半满，压缩收益就小得多。
+//
+// 这里维护一张 slab 头表（只记地址，不碰内容），定期统计「每块还剩多少活对象」。
+const MAX_TRACKED_SLABS: usize = 4096;
+static SLAB_HDRS: [AtomicUsize; MAX_TRACKED_SLABS] =
+    [const { AtomicUsize::new(0) }; MAX_TRACKED_SLABS];
+static SLAB_HDRS_N: AtomicUsize = AtomicUsize::new(0);
+
+/// 登记一块新 slab（在 SLAB_LOCK 内调用）。
+#[inline]
+fn track_slab(hdr: *mut SlabHdr) {
+    let n = SLAB_HDRS_N.load(Ordering::Relaxed);
+    if n < MAX_TRACKED_SLABS {
+        SLAB_HDRS[n].store(hdr as usize, Ordering::Relaxed);
+        SLAB_HDRS_N.store(n + 1, Ordering::Relaxed);
+    }
+}
+
+/// 注销一块被归还的 slab（在 SLAB_LOCK 内调用）。
+#[inline]
+fn untrack_slab(hdr: *mut SlabHdr) {
+    let n = SLAB_HDRS_N.load(Ordering::Relaxed);
+    let key = hdr as usize;
+    for i in 0..n {
+        if SLAB_HDRS[i].load(Ordering::Relaxed) == key {
+            // 用最后一项填补空洞，保持 0..n 连续
+            let last = SLAB_HDRS[n - 1].load(Ordering::Relaxed);
+            SLAB_HDRS[i].store(last, Ordering::Relaxed);
+            SLAB_HDRS_N.store(n - 1, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
+/// SXDffle 0.261221：**slab 占用直方图**。
+///
+/// 返回 `(满/半满/稀疏/极稀疏/空 各多少块, slab 总字节, 存活对象数)`。
+/// 「极稀疏」= 每块 ≤8 个活对象，这些块是压缩（compaction）的首选目标。
+pub fn slab_occupancy() -> ([usize; 5], usize, usize) {
+    slab_lock();
+    let n = SLAB_HDRS_N.load(Ordering::Relaxed);
+    let mut buckets = [0usize; 5];
+    let mut bytes = 0usize;
+    let mut live_objs = 0usize;
+    for i in 0..n {
+        let addr = SLAB_HDRS[i].load(Ordering::Relaxed);
+        if addr == 0 {
+            continue;
+        }
+        let h = addr as *const SlabHdr;
+        let (class, live) = unsafe { ((*h).class as usize, (*h).live as usize) };
+        if unsafe { (*h).magic } != SLAB_MAGIC || class == 0 {
+            continue;
+        }
+        bytes += SLAB_BYTES;
+        live_objs += live;
+        // 容量：块内可用字节 / 该类步长
+        let block = class * CLASS_STEP;
+        let cap = if block == 0 { 1 } else { (SLAB_BYTES - SLAB_HDR) / block };
+        let bucket = if live == 0 {
+            4
+        } else if live <= 8 {
+            3
+        } else if live * 4 <= cap {
+            2
+        } else if live * 2 <= cap {
+            1
+        } else {
+            0
+        };
+        buckets[bucket] += 1;
+    }
+    slab_unlock();
+    (buckets, bytes, live_objs)
 }
 
 /// SXDffle：slab 从系统拿到过多少字节（只增不减，用于观察峰值）。

@@ -43,6 +43,9 @@ pub fn heap_byte_stats() -> (usize, usize, usize) {
 /// SXDffle：存活对象按分配尺寸分桶（用来判断千万级对象到底是什么）。
 pub use types::{SIZE_CLASSES, SIZE_CLASS_LABELS, SLAB_HOOK, live_size_histogram};
 
+/// SXDffle 0.261221：slab 占用直方图 (满/半满/稀疏/极稀疏/空, 字节, 存活对象数)。
+pub use types::slab_occupancy;
+
 /// SXDffle 0.261183：累计 GC 对象分配次数（算「每帧新建多少个」）。
 pub fn alloc_total() -> usize {
     types::alloc_total()

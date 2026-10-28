@@ -665,7 +665,12 @@ impl Player {
         while frame < max_frames_per_tick && self.frame_accumulator >= frame_duration {
             let timer = Instant::now();
             RUN_FRAME_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
-            self.run_frame();
+            {
+                // 0.261220：把 run_frame 的**引擎侧**分配单独记账。
+                // `run_all_phases_avm2` 内部有更细的标签，会覆盖这一段。
+                let _sxd_tag = crate::alloc_tag::Guard::new(crate::alloc_tag::TAG_ENGINE_FRAME);
+                self.run_frame();
+            }
             let elapsed = timer.elapsed().as_millis() as f64;
 
             self.add_frame_timing(elapsed);

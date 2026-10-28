@@ -2147,10 +2147,25 @@ fn render_thread(
                 let mid_cycle = phase != 0 && phase != 255;
                 // 额度 = 需要处理的对象数 × 单价；夹在 [300µs, 16ms]。
                 let rate_allowance = ((need_objs * ns_per_obj / 1000.0) as u64).clamp(300, 16_000);
-                // 周期没走完时给满（最多 12ms），保证它能在几帧内收尾。
-                let allowance = if mid_cycle { 12_000 } else { rate_allowance };
-                // 加载期 / 周期没走完 / 在增长 / 堆偏大 → 都要动手。
-                let want = mid_cycle || pump_loading || gc_rate_per_sec > 0.0 || c > gc_pump_floor;
+                // 0.261216：周期中不再给 12ms。
+                //
+                // 215 实测：帧工作本来就有 15.7ms，再叠 12ms 的 GC，
+                // 长帧从 391 涨到 635（>100ms 从 284 涨到 461），换来的只是堆峰值 714 万 vs 857 万。
+                // 这笔交易不划算 —— 平滑优先。
+                //
+                // 改成 3ms：一轮要更多帧才走完，但每帧最多多付 3ms（占比 5~10%）。
+                // 帧本身已经很重（>28ms）时干脆让路，不叠加。
+                let frame_heavy = (tick_us + last_render_us) > 28_000;
+                let allowance = if mid_cycle {
+                    if frame_heavy { 0 } else { 3_000 }
+                } else {
+                    rate_allowance
+                };
+                // 加载期 / 周期没走完（且给得起额度）/ 在增长 / 堆偏大 → 都要动手。
+                let want = (mid_cycle && allowance > 0)
+                    || pump_loading
+                    || (!frame_heavy && gc_rate_per_sec > 0.0)
+                    || c > gc_pump_floor;
                 if mid_cycle && phase != gc_last_phase {
                     log::info!("SXDffle embed: GC 周期进行中 phase={} 堆 {} 万", phase, c / 10000);
                 }

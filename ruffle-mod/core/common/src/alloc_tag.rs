@@ -25,7 +25,15 @@ use std::cell::Cell;
 /// 是仅次于 GC slab 和 AS3执行 的第三大块，但它是个垃圾桶：
 /// tick、采样、JNI 消息、tokio 网络线程全都落在里面，没法动手。
 /// 拆成 tick / 采样 / 消息 三类之后，下次就能指到具体那一段。
-pub const TAG_COUNT: usize = 17;
+pub const TAG_COUNT: usize = 19;
+
+/// 0.261219：把 `宿主Tick` 那 318MB 再拆两刀。
+///
+/// 318MB 是我们自己代码分配的（不是 AS3、不是位图、不是 SWF），
+/// 而 tick 里只有三个子阶段：sockets、net_connections、update(StreamManager)。
+/// 拆开就知道该改哪一个。
+pub const TAG_HOST_NET: u8 = 17;
+pub const TAG_HOST_UPD: u8 = 18;
 
 /// tick 阶段（`Player::tick`：update / timers / sockets / run_frame 之外的部分）。
 pub const TAG_HOST_TICK: u8 = 14;
@@ -55,6 +63,8 @@ pub const NAMES: [&str; TAG_COUNT] = [
     "宿主Tick",
     "宿主采样",
     "宿主消息",
+    "宿主网络",
+    "宿主Update",
 ];
 
 thread_local! {

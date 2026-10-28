@@ -715,12 +715,13 @@ impl Player {
         UPDATE_PHASE_US[0].fetch_add(t.elapsed().as_micros() as usize, AtomicOrdering::Relaxed);
 
         let t = Instant::now();
-        self.update_sockets();
+        {
+            // 0.261219：这两段单独记账 —— 它们过去都算在「宿主Tick」那 318MB 里。
+            let _sxd_tag = crate::alloc_tag::Guard::new(crate::alloc_tag::TAG_HOST_NET);
+            self.update_sockets();
+            self.update_net_connections();
+        }
         UPDATE_PHASE_US[1].fetch_add(t.elapsed().as_micros() as usize, AtomicOrdering::Relaxed);
-
-        let t = Instant::now();
-        self.update_net_connections();
-        UPDATE_PHASE_US[2].fetch_add(t.elapsed().as_micros() as usize, AtomicOrdering::Relaxed);
 
         let t = Instant::now();
         self.update_timers(dt);
@@ -741,9 +742,13 @@ impl Player {
         //
         // 真正该省的是 `update` 内部的 `run_mouse_pick`（194 已在 `skip_pick`
         // 里解决），而不是整个 `update`。
-        self.update(|context| {
-            StreamManager::tick(context, dt);
-        });
+        {
+            // 0.261219：`update`（含 StreamManager）单独记账。
+            let _sxd_tag = crate::alloc_tag::Guard::new(crate::alloc_tag::TAG_HOST_UPD);
+            self.update(|context| {
+                StreamManager::tick(context, dt);
+            });
+        }
         UPDATE_PHASE_US[4].fetch_add(t.elapsed().as_micros() as usize, AtomicOrdering::Relaxed);
 
         let t = Instant::now();

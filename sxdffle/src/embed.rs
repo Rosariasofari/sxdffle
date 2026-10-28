@@ -2147,17 +2147,33 @@ fn render_thread(
                 let mid_cycle = phase != 0 && phase != 255;
                 // 额度 = 需要处理的对象数 × 单价；夹在 [300µs, 16ms]。
                 let rate_allowance = ((need_objs * ns_per_obj / 1000.0) as u64).clamp(300, 16_000);
-                // 0.261216：周期中不再给 12ms。
+                // 0.261217：**按「目标周期时长」反算额度**，而不是拍一个毫秒数。
                 //
-                // 215 实测：帧工作本来就有 15.7ms，再叠 12ms 的 GC，
-                // 长帧从 391 涨到 635（>100ms 从 284 涨到 461），换来的只是堆峰值 714 万 vs 857 万。
-                // 这笔交易不划算 —— 平滑优先。
+                // 216 的日志暴露了真正的问题：
+                //   11:26:59 phase=1（开始标记）→ 11:34:34 phase=3（才开始清扫）
+                //   **一轮标记花了 7 分 35 秒**
+                // 原因不是额度太小，而是额度被 `sched.remaining_us()` 卡死了：
+                // 调度器的维护预算 = 帧工作 × 15%，16ms 的帧只有 2.4ms，其它维护还要分。
+                // 于是 GC 每帧实际只拿到 ~1ms，一轮自然要跑几分钟。
                 //
-                // 改成 3ms：一轮要更多帧才走完，但每帧最多多付 3ms（占比 5~10%）。
-                // 帧本身已经很重（>28ms）时干脆让路，不叠加。
+                // 正确的约束不是「每帧不超过帧长的百分之几」，而是「一轮要在 T 秒内走完」：
+                //   一轮纯工作 = 堆对象数 × 单价
+                //   每帧需要 = 一轮纯工作 / (T × 帧率)
+                // 堆越大，自动给得越多；堆小了自动回落。T 取 8 秒。
+                let frame_ms = ((tick_us + last_render_us) as f64 / 1000.0).max(8.0);
+                let fps = (1000.0 / frame_ms).clamp(5.0, 60.0);
+                let cycle_work_us = (c as f64) * ns_per_obj / 1000.0;
+                let cycle_target_secs = 8.0;
+                let cycle_allowance = (cycle_work_us / (cycle_target_secs * fps))
+                    .clamp(400.0, 6_000.0) as u64;
                 let frame_heavy = (tick_us + last_render_us) > 28_000;
                 let allowance = if mid_cycle {
-                    if frame_heavy { 0 } else { 3_000 }
+                    if frame_heavy {
+                        // 帧已经很重：只给最小维护量，别把一帧顶穿。
+                        cycle_allowance.min(1_000)
+                    } else {
+                        cycle_allowance
+                    }
                 } else {
                     rate_allowance
                 };
@@ -2226,13 +2242,15 @@ fn render_thread(
                     // 每 8 批（约 2 秒）记一次，避免日志本身成为负担
                     if gc_pump_batches % 64 == 1 {
                         log::info!(
-                            "SXDffle embed: GC 切片 #{} {} → {} 个对象（额度 {}µs · 实花 {}µs · {:.0}ns/对象）",
+                            "SXDffle embed: GC 切片 #{} {} → {} 个对象（额度 {}µs · 实花 {}µs · {:.0}ns/对象 · phase {} · 一轮预估 {:.1}s）",
                             gc_pump_batches,
                             b,
                             a,
                             allowance,
                             pump_us,
-                            sched.gc_ns_per_obj()
+                            sched.gc_ns_per_obj(),
+                            phase,
+                            ((c as f64) * sched.gc_ns_per_obj() as f64) / 1e9
                         );
                     }
                 }

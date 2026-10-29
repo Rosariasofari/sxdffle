@@ -483,13 +483,37 @@ impl<'gc> LoadManager<'gc> {
             movie.try_fire_loaderinfo_events(context);
         }
         let handles: Vec<_> = context.load_manager.0.iter().map(|(h, _)| h).collect();
+        // SXDffle 0.261223：**Loader 的 init/complete 事件按帧限流**。
+        //
+        // 222 的日志里最糟的几帧长这样：
+        //   段 0/0/0/2143（enter 内：孤儿0 舞台0；exit 内：广播2143 ctx3d0 孤儿0）
+        //   指令 606万 · 314ns/条
+        // 也就是说：**exit 段 2.1 秒全花在 `try_fire_loaderinfo_events` 里**，
+        // 因为它同步执行了游戏自己的 `onLoad`（解析配置、建对象）。
+        // 广播数量是 0，所以问题不在 broadcast_event。
+        //
+        // 这里改成每帧最多推进少量 loader（且不超过 8ms）：
+        // 一次 2.1 秒的冻结会被摊成十几帧各 100~200ms，
+        // 而加载语义不变（loader 本来就是异步完成的，晚几帧 fire 无副作用）。
+        let t0 = std::time::Instant::now();
+        let mut fired = 0usize;
+        let budget = std::time::Duration::from_millis(8);
+        const MAX_LOADERS_PER_FRAME: usize = 2;
+        let total = handles.len();
         for handle in handles {
+            if fired >= MAX_LOADERS_PER_FRAME || t0.elapsed() >= budget {
+                break;
+            }
             if let Some(MovieLoader { target_clip, .. }) = context.load_manager.get_loader(handle)
                 && let Some(movie) = target_clip.as_movie_clip()
                 && movie.try_fire_loaderinfo_events(context)
             {
-                context.load_manager.remove_loader(handle)
+                context.load_manager.remove_loader(handle);
+                fired += 1;
             }
+        }
+        if total > fired && fired > 0 {
+            tracing::debug!("Loader 事件限流：本帧 {} 个，剩余 {} 个", fired, total - fired);
         }
     }
 }

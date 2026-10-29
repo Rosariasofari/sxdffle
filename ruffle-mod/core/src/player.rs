@@ -2873,6 +2873,11 @@ impl Player {
     ///
     /// 实测 320 万对象一整轮要 1.0~1.2 秒，期间画面完全停住；
     /// 拆成四次、每帧跑一次，卡顿降到 250ms 级，用户几乎无感。
+    /// SXDffle 0.261224：Loader 事件限流统计 `(发生次数, 被推迟, 已 fire)`。
+    pub fn loader_throttle_stats() -> (usize, usize, usize) {
+        crate::loader::loader_throttle_stats()
+    }
+
     pub fn force_full_gc_budgeted(&mut self) -> (usize, usize) {
         let before = self.gc_stats().0;
         if let Ok(mut arena) = self.gc_arena.try_borrow_mut() {

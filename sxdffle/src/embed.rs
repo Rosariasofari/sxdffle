@@ -3926,6 +3926,15 @@ fn render_thread(
                     ruffle_core::loader_stats::libraries_pruned(),
                     ruffle_core::swf_load_stats().0
                 );
+                {
+                    let (ev, def, fired) = ruffle_core::Player::loader_throttle_stats();
+                    if ev > 0 || fired > 0 {
+                        log::info!(
+                            "SXDffle embed: Loader 事件限流 {} 次 · 已 fire {} 个 · 推迟 {} 个（每帧 ≤2 个 / 8ms）",
+                            ev, fired, def
+                        );
+                    }
+                }
                 let (rb_b, rb_n) = ruffle_core::Player::rebuildable_bitmaps();
                 let (b_inst, b_calls, _, _) = ruffle_core::Player::rebuildable_bitmap_diag();
                 log::info!(

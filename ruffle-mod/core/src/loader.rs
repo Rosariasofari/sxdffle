@@ -512,8 +512,13 @@ impl<'gc> LoadManager<'gc> {
                 fired += 1;
             }
         }
-        if total > fired && fired > 0 {
-            tracing::debug!("Loader 事件限流：本帧 {} 个，剩余 {} 个", fired, total - fired);
+        if total > fired {
+            // 0.261224：累计计时限流效果，宿主每 15 秒打一次。
+            LOADER_THROTTLE_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            LOADER_THROTTLE_DEFERRED.fetch_add(total - fired, std::sync::atomic::Ordering::Relaxed);
+        }
+        if fired > 0 {
+            LOADER_FIRED_TOTAL.fetch_add(fired, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -588,6 +593,21 @@ impl<'gc> MovieLoaderVMData<'gc> {
             _ => None,
         }
     }
+}
+
+// SXDffle 0.261224：Loader 事件限流的计数器（事件数 / 被推迟的 loader 数 / 已 fire 的 loader 数）。
+static LOADER_THROTTLE_EVENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LOADER_THROTTLE_DEFERRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LOADER_FIRED_TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// SXDffle 0.261224：`(限流发生次数, 被推迟的 loader 总数, 已 fire 的 loader 总数)`。
+pub fn loader_throttle_stats() -> (usize, usize, usize) {
+    use std::sync::atomic::Ordering;
+    (
+        LOADER_THROTTLE_EVENTS.load(Ordering::Relaxed),
+        LOADER_THROTTLE_DEFERRED.load(Ordering::Relaxed),
+        LOADER_FIRED_TOTAL.load(Ordering::Relaxed),
+    )
 }
 
 /// A struct that holds the state for asynchronous movie loads.

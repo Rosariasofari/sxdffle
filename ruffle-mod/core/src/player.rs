@@ -2873,6 +2873,11 @@ impl Player {
     ///
     /// 实测 320 万对象一整轮要 1.0~1.2 秒，期间画面完全停住；
     /// 拆成四次、每帧跑一次，卡顿降到 250ms 级，用户几乎无感。
+    /// SXDffle 0.261228：指令对统计（取并清零），按次数降序。
+    pub fn take_op_pairs(n: usize) -> Vec<(String, u64)> {
+        crate::avm2::opstats::take_pairs(n)
+    }
+
     /// SXDffle 0.261227：方法级采样画像（取并清零），按采样次数降序。
     pub fn take_method_profile(n: usize) -> Vec<(String, u64)> {
         crate::sxd_watch::take_method_profile(n)

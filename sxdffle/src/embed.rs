@@ -3939,6 +3939,15 @@ fn render_thread(
                             .collect();
                         log::info!("SXDffle embed: 方法画像(采样) {}", parts.join(" · "));
                     }
+                    // 0.261228：指令对 TOP —— 超指令融合的目标就从这里选。
+                    let pairs = ruffle_core::Player::take_op_pairs(8);
+                    if !pairs.is_empty() {
+                        let parts: Vec<String> = pairs
+                            .iter()
+                            .map(|(p, n)| format!("{} {}", p, n))
+                            .collect();
+                        log::info!("SXDffle embed: 指令对TOP {}", parts.join(" · "));
+                    }
                 }
                 {
                     let (ev, def, fired) = ruffle_core::Player::loader_throttle_stats();

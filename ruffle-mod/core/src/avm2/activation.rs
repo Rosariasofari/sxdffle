@@ -669,6 +669,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 let dbg = format!("{op:?}");
                 let name = crate::avm2::opstats::variant_name(&dbg);
                 crate::avm2::opstats::note(name);
+                // 0.261228：顺带记「相邻指令对」，为超指令融合选目标。
+                // 用静态表里的同名字符串，避免每采样点分配。
+                if let Some(s) = crate::avm2::opstats::static_name(name) {
+                    crate::avm2::opstats::note_pair(s);
+                }
                 // SXDffle：同一个采样点顺手喂慢帧看门狗 —— 长帧卡住时，
                 // 渲染循环的所有采样都停摆，只有这里还在跑到。
                 crate::sxd_watch::tick(method, name);

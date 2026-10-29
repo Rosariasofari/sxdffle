@@ -86,6 +86,68 @@ pub fn total_ops() -> u64 {
     TOTAL_OPS.load(Ordering::Relaxed)
 }
 
+// ---------------------------------------------------------------------------
+// 0.261228：**指令对统计**（为「超指令融合」选目标）
+//
+// 227 的方法画像显示 88% 的采样落在同一个 `frame1` 脚本里，
+// 而我们的 `AVM2 热点` 只给单条指令的占比 —— 那不足以决定「把哪两条粘起来」。
+// 超指令的收益 = 省掉的 dispatch 次数，所以要看**相邻对**的频次。
+//
+// 这里在采样点（1/2048）顺手记一次 `上一对 -> 这一条`，开销可忽略。
+thread_local! {
+    static PREV_OP: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
+    static PAIRS: std::cell::RefCell<std::collections::HashMap<(String, String), u64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// 记一次「相邻指令对」。`name` 必须来自 `variant_name` 的静态集合。
+#[inline]
+pub fn note_pair(name: &'static str) {
+    PREV_OP.with(|p| {
+        let mut prev = p.borrow_mut();
+        if let Some(a) = *prev {
+            PAIRS.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() < 4096 {
+                    *m.entry((a.to_string(), name.to_string())).or_insert(0) += 1;
+                }
+            });
+        }
+        *prev = Some(name);
+    });
+}
+
+/// 把运行期的指令名映射到静态字符串表（避免每次采样分配）。
+///
+/// 表里没有的名字返回 `None`（冷门指令不参与配对统计）。
+pub fn static_name(name: &str) -> Option<&'static str> {
+    const NAMES: &[&str] = &[
+        "GetLocal", "SetLocal", "StoreLocal", "IncLocalI", "DecLocalI",
+        "GetPropertyFast", "SetProperty", "CallProperty", "CallPropVoid",
+        "PushInt", "PushString", "PushUInt", "PushByte", "PushTrue", "PushFalse",
+        "PushNull", "PushUndefined", "Pop", "Dup", "Swap",
+        "LessThan", "LessEquals", "GreaterThan", "GreaterEquals", "Equals",
+        "Add", "Subtract", "Multiply", "Divide", "Modulo",
+        "IfTrue", "IfFalse", "Jump", "Coerce", "CoerceS", "CoerceI",
+        "Construct", "NewArray", "NewObject", "ReturnVoid", "ReturnValue",
+    ];
+    NAMES.iter().find(|n| **n == name).copied()
+}
+
+/// 取并清零指令对统计，按次数降序返回前 `n` 个。
+pub fn take_pairs(n: usize) -> Vec<(String, u64)> {
+    PAIRS.with(|m| {
+        let map = std::mem::take(&mut *m.borrow_mut());
+        let mut v: Vec<(String, u64)> = map
+            .into_iter()
+            .map(|((a, b), c)| (format!("{a}+{b}"), c))
+            .collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.truncate(n);
+        v
+    })
+}
+
 /// 取出计数并清零，按耗时降序返回 (指令名, 采样次数, 耗时微秒)。
 pub fn take() -> Vec<(String, u64, u64)> {
     COUNTS.with(|c| {

@@ -94,6 +94,31 @@ pub fn total_ops() -> u64 {
 // 超指令的收益 = 省掉的 dispatch 次数，所以要看**相邻对**的频次。
 //
 // 这里在采样点（1/2048）顺手记一次 `上一对 -> 这一条`，开销可忽略。
+/// 0.261229：**精确指令计数**（不是采样）。
+///
+/// 之前所有「ns/条」都是 `总时间 / 采样估算条数`，误差极大：
+/// `total_ops()` 只统计 1/2048 采样点乘以 2048，遇到短方法会系统性偏低。
+/// 只有每帧真实计数，才能回答「解释器一条指令到底多少纳秒」——
+/// 这个数决定 L1/L2/L3 三级台阶值不值得做。
+thread_local! {
+    static REAL_OPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// 记一条真实执行的指令（每指令一次 TLS 访问 + 自增）。
+#[inline(always)]
+pub fn note_real_op() {
+    REAL_OPS.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// 取并清零真实指令计数。
+pub fn take_real_ops() -> u64 {
+    REAL_OPS.with(|c| {
+        let v = c.get();
+        c.set(0);
+        v
+    })
+}
+
 thread_local! {
     static PREV_OP: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
     static PAIRS: std::cell::RefCell<std::collections::HashMap<(String, String), u64>> =

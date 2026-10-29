@@ -660,6 +660,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         loop {
             let op = &opcodes[ip];
             ip += 1;
+            // 0.261229：真实指令计数（每帧清零，用来算真正的 ns/条）。
+            crate::avm2::opstats::note_real_op();
             avm_debug!(self.avm2(), "Opcode: {op:?}");
 
             sxd_sample = sxd_sample.wrapping_add(1);

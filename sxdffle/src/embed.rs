@@ -3939,6 +3939,20 @@ fn render_thread(
                             .collect();
                         log::info!("SXDffle embed: 方法画像(采样) {}", parts.join(" · "));
                     }
+                    // 0.261229：**真实 ns/条**。取本周期真实指令数，除以本周期帧总时间。
+                    {
+                        let ops = ruffle_core::Player::take_real_ops();
+                        if ops > 0 {
+                            let dt_us = 15_000_000u64;
+                            let ns = dt_us as f64 * 1000.0 / ops as f64;
+                            log::info!(
+                                "SXDffle embed: 真实指令 {} 万/15s（{:.0} 万/秒）· 折算 {:.0}ns/条（按 15 秒墙钟）",
+                                ops / 10_000,
+                                ops as f64 / 15.0 / 10_000.0,
+                                ns
+                            );
+                        }
+                    }
                     // 0.261228：指令对 TOP —— 超指令融合的目标就从这里选。
                     let pairs = ruffle_core::Player::take_op_pairs(8);
                     if !pairs.is_empty() {

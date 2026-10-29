@@ -629,6 +629,12 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let _sxd_tag = crate::alloc_tag::Guard::new(3);
         // SXDffle：记录调用深度，供「脚本执行中回收」判断是否处于最外层回调。
         let _sxd_depth = crate::sxd_watch::CallDepthGuard::new();
+        // 0.261225：记住「最外层有名字的调用」，慢帧现场里用它给匿名函数定位。
+        if crate::sxd_watch::call_depth() <= 1
+            && let Some(n) = method.method_name()
+        {
+            crate::sxd_watch::note_entry(n.as_ref());
+        }
         // The method must be verified at this point
 
         let verified_info = method.get_verified_info();

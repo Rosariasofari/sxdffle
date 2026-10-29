@@ -500,8 +500,10 @@ impl<'gc> LoadManager<'gc> {
         let budget = std::time::Duration::from_millis(8);
         const MAX_LOADERS_PER_FRAME: usize = 2;
         let total = handles.len();
+        let mut hit_limit = false;
         for handle in handles {
             if fired >= MAX_LOADERS_PER_FRAME || t0.elapsed() >= budget {
+                hit_limit = true;
                 break;
             }
             if let Some(MovieLoader { target_clip, .. }) = context.load_manager.get_loader(handle)
@@ -512,10 +514,12 @@ impl<'gc> LoadManager<'gc> {
                 fired += 1;
             }
         }
-        if total > fired {
-            // 0.261224：累计计时限流效果，宿主每 15 秒打一次。
+        // 0.261225：只在「因为限流而提前退出、且确实还有 loader 没轮到」时才计数。
+        // 224 的写法把「所有等待中的 loader」每帧都累加了一次，
+        // 于是 15 分钟里「推迟」涨到 539 万 —— 那个数没有意义。
+        if hit_limit && total > fired {
             LOADER_THROTTLE_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            LOADER_THROTTLE_DEFERRED.fetch_add(total - fired, std::sync::atomic::Ordering::Relaxed);
+            LOADER_THROTTLE_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if fired > 0 {
             LOADER_FIRED_TOTAL.fetch_add(fired, std::sync::atomic::Ordering::Relaxed);

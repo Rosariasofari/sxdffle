@@ -308,6 +308,27 @@ pub struct SlowFrame {
 
 static SLOW: Mutex<Option<SlowFrame>> = Mutex::new(None);
 
+/// 0.261225：**当前最外层有名字的 AS3 方法**。
+///
+/// 慢帧现场里 60% 是 `<anonymous> (深度11)` —— 这没法定位。
+/// 但只要记住「最外层被调用的有名字的方法」，就能把匿名函数归到它的入口上。
+static LAST_ENTRY: Mutex<Option<String>> = Mutex::new(None);
+
+/// 记录一个「最外层有名字的调用」。（只在深度 1 时调用，开销可忽略）
+pub fn note_entry(name: &str) {
+    if let Ok(mut g) = LAST_ENTRY.try_lock() {
+        match g.as_deref() {
+            Some(old) if old == name => {}
+            _ => *g = Some(name.to_string()),
+        }
+    }
+}
+
+/// 取当前最外层入口名。
+pub fn entry_name() -> Option<String> {
+    LAST_ENTRY.try_lock().ok().and_then(|g| g.clone())
+}
+
 /// 解释器指令边界调用：本帧过慢时记录一次现场（内部 400ms 节流）。
 ///
 /// 平时的开销是一次原子 load + 一次比较；只有帧已经超过 1.2 秒才会格式化字符串，
@@ -334,7 +355,7 @@ pub fn tick(method: crate::avm2::Method<'_>, opname: &str) {
         return;
     }
 
-    let method_name = format!(
+    let mut method_name = format!(
         "{} (深度{})",
         method
             .method_name()
@@ -342,6 +363,11 @@ pub fn tick(method: crate::avm2::Method<'_>, opname: &str) {
             .unwrap_or_else(|| "<anonymous>".to_string()),
         call_depth()
     );
+    if method_name.starts_with("<anonymous>")
+        && let Some(entry) = entry_name()
+    {
+        method_name = format!("{method_name} · 入口 {entry}");
+    }
     let top_ops = crate::avm2::opstats::snapshot_top(4);
     if let Ok(mut guard) = SLOW.try_lock() {
         *guard = Some(SlowFrame {

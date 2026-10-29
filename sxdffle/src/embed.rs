@@ -3954,12 +3954,22 @@ fn render_thread(
                         if ops > 0 && busy_us > 0 {
                             let ns = busy_us as f64 * 1000.0 / ops as f64;
                             let mops = ops as f64 / (busy_us as f64 / 1e6) / 1e6;
+                            // 0.261231：把「脚本忙时」拆成「指令时间」和「原生/等待」。
+                            //
+                            // 230 已证明释义器是 6.6~16.8M 条/秒（≈60~90ns/条），
+                            // 所以 75ns/条 可以当作**指令本身的成本**；超出部分就是
+                            // 原生调用（Loader 事件、BitmapData、Array.sort…）、
+                            // GC 和缓存抖动。这个差值是剩下唯一的主战场。
+                            let instr_us = ops as f64 * 75.0 / 1000.0;
+                            let native_us = (busy_us as f64 - instr_us).max(0.0);
                             log::info!(
-                                "SXDffle embed: 真实指令 {} 万 · 脚本忙 {:.1}s · **{:.0}ns/条** · {:.2}M 条/秒（仅脚本时间）",
+                                "SXDffle embed: 真实指令 {} 万 · 脚本忙 {:.1}s · **{:.0}ns/条**（{:.2}M 条/秒）· 其中指令 {:.1}s / 原生+等待 {:.1}s",
                                 ops / 10_000,
                                 busy_us as f64 / 1e6,
                                 ns,
-                                mops
+                                mops,
+                                instr_us / 1e6,
+                                native_us / 1e6
                             );
                         }
                     }

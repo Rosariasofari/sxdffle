@@ -314,6 +314,34 @@ static SLOW: Mutex<Option<SlowFrame>> = Mutex::new(None);
 /// 但只要记住「最外层被调用的有名字的方法」，就能把匿名函数归到它的入口上。
 static LAST_ENTRY: Mutex<Option<(String, u32)>> = Mutex::new(None);
 
+/// 0.261227：方法级采样计数 `类名#方法索引 -> 采样次数`。
+static METHOD_SAMPLES: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+
+/// 记一次方法采样。
+#[inline]
+fn note_method_sample(key: String) {
+    if let Ok(mut g) = METHOD_SAMPLES.try_lock() {
+        if g.is_none() {
+            *g = Some(std::collections::HashMap::new());
+        }
+        if let Some(map) = g.as_mut() {
+            *map.entry(key).or_insert(0u64) += 1;
+        }
+    }
+}
+
+/// 取并清零方法采样画像，按次数降序返回前 `n` 个。
+pub fn take_method_profile(n: usize) -> Vec<(String, u64)> {
+    let Ok(mut g) = METHOD_SAMPLES.try_lock() else {
+        return Vec::new();
+    };
+    let map = g.take().unwrap_or_default();
+    let mut v: Vec<(String, u64)> = map.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.truncate(n);
+    v
+}
+
 /// 记录一个「最外层有名字的调用」。`depth` 越小越靠近入口。
 ///
 /// 226：只在「比已记录的更浅」时才覆盖 —— 这样留下的是整条调用链上最外层那个带名字的方法。
@@ -343,6 +371,21 @@ pub fn entry_name() -> Option<String> {
 /// 那时这一帧本来就已经失败了，诊断价值远大于开销。
 #[inline]
 pub fn tick(method: crate::avm2::Method<'_>, opname: &str) {
+    // 0.261227：**方法级采样画像**（借现成的 1/2048 采样点，几乎零成本）。
+    //
+    // 慢帧现场告诉我们「哪一帧慢、在哪个方法里」，但回答不了「这个游戏的时间
+    // 总体花在哪些方法上」。这里按采样次数记账：一个方法被采到多少次，
+    // 就代表它吃了多少条指令。
+    {
+        let name = method
+            .method_name()
+            .filter(|n| !n.is_empty())
+            .map(|n| n.into_owned())
+            .or_else(|| method.translation_unit().name().map(|n| n.to_string()));
+        if let Some(n) = name {
+            note_method_sample(format!("{}#{}", n, method.abc_method_index()));
+        }
+    }
     let start = FRAME_START_US.load(Ordering::Relaxed);
     if start == 0 {
         return;

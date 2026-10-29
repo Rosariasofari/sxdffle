@@ -3927,6 +3927,20 @@ fn render_thread(
                     ruffle_core::swf_load_stats().0
                 );
                 {
+                    // 0.261227：**方法级采样画像** —— 这个游戏的时间到底花在哪些方法上。
+                    let prof = ruffle_core::Player::take_method_profile(8);
+                    if !prof.is_empty() {
+                        let total: u64 = prof.iter().map(|(_, n)| *n).sum();
+                        let parts: Vec<String> = prof
+                            .iter()
+                            .map(|(name, n)| {
+                                format!("{} {:.0}%", name, (*n as f64) * 100.0 / total.max(1) as f64)
+                            })
+                            .collect();
+                        log::info!("SXDffle embed: 方法画像(采样) {}", parts.join(" · "));
+                    }
+                }
+                {
                     let (ev, def, fired) = ruffle_core::Player::loader_throttle_stats();
                     if ev > 0 || fired > 0 {
                         log::info!(

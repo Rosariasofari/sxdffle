@@ -630,10 +630,21 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         // SXDffle：记录调用深度，供「脚本执行中回收」判断是否处于最外层回调。
         let _sxd_depth = crate::sxd_watch::CallDepthGuard::new();
         // 0.261225：记住「最外层有名字的调用」，慢帧现场里用它给匿名函数定位。
-        if crate::sxd_watch::call_depth() <= 1
-            && let Some(n) = method.method_name()
+        // 0.261226：名字为空时退回「所属类名#方法索引」—— 实测最外层也常是匿名函数，
+        // 只认 method_name() 会得到空字符串（225 的日志里 `入口` 后面就是空的）。
         {
-            crate::sxd_watch::note_entry(n.as_ref());
+            let depth = crate::sxd_watch::call_depth();
+            if depth <= 4 {
+                let name = method
+                    .method_name()
+                    .filter(|n| !n.is_empty())
+                    .map(|n| n.into_owned())
+                    .or_else(|| method.translation_unit().name().map(|n| n.to_string()));
+                if let Some(n) = name {
+                    let label = format!("{}#{}", n, method.abc_method_index());
+                    crate::sxd_watch::note_entry(&label, depth.min(255) as u32);
+                }
+            }
         }
         // The method must be verified at this point
 

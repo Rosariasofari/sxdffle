@@ -312,21 +312,29 @@ static SLOW: Mutex<Option<SlowFrame>> = Mutex::new(None);
 ///
 /// 慢帧现场里 60% 是 `<anonymous> (深度11)` —— 这没法定位。
 /// 但只要记住「最外层被调用的有名字的方法」，就能把匿名函数归到它的入口上。
-static LAST_ENTRY: Mutex<Option<String>> = Mutex::new(None);
+static LAST_ENTRY: Mutex<Option<(String, u32)>> = Mutex::new(None);
 
-/// 记录一个「最外层有名字的调用」。（只在深度 1 时调用，开销可忽略）
-pub fn note_entry(name: &str) {
+/// 记录一个「最外层有名字的调用」。`depth` 越小越靠近入口。
+///
+/// 226：只在「比已记录的更浅」时才覆盖 —— 这样留下的是整条调用链上最外层那个带名字的方法。
+pub fn note_entry(name: &str, depth: u32) {
+    if name.is_empty() {
+        return;
+    }
     if let Ok(mut g) = LAST_ENTRY.try_lock() {
-        match g.as_deref() {
-            Some(old) if old == name => {}
-            _ => *g = Some(name.to_string()),
+        let replace = match g.as_ref() {
+            None => true,
+            Some((old, d)) => depth < *d || (depth == *d && old != name),
+        };
+        if replace {
+            *g = Some((name.to_string(), depth));
         }
     }
 }
 
 /// 取当前最外层入口名。
 pub fn entry_name() -> Option<String> {
-    LAST_ENTRY.try_lock().ok().and_then(|g| g.clone())
+    LAST_ENTRY.try_lock().ok().and_then(|g| g.as_ref().map(|(n, d)| format!("{n}@深度{d}")))
 }
 
 /// 解释器指令边界调用：本帧过慢时记录一次现场（内部 400ms 节流）。

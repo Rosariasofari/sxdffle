@@ -145,6 +145,19 @@ extern "C" {
     fn ANativeWindow_release(window: *mut c_void);
     fn ANativeWindow_getWidth(window: *mut c_void) -> i32;
     fn ANativeWindow_getHeight(window: *mut c_void) -> i32;
+    /// 0.261232：**把窗口缓冲改成源分辨率**。
+    ///
+    /// 231 的渲染分段：`record 1.1 · submit 3.6 · present 3.0 = 7.8ms`。
+    /// 其中 submit + present 6.6ms 是**按像素计费**的：我们现在按 1600×900（144 万像素）
+    /// 提交，而 SWF 原生只有 1250×650（81 万像素）。
+    /// 改成 1156×650（按源缩放 s=0.722）后填充量少 48%，且几何 UV 已归一化，
+    /// 画面只是等比缩小到窗口 —— 这正是 09 号文档 A 方案的落地。
+    fn ANativeWindow_setBuffersGeometry(
+        window: *mut c_void,
+        width: i32,
+        height: i32,
+        format: i32,
+    ) -> i32;
 }
 
 /// 对 `ANativeWindow*` 的 RAII 包装。
@@ -939,6 +952,14 @@ impl AndroidSurfaceWindow {
     fn height(&self) -> i32 {
         unsafe { ANativeWindow_getHeight(self.0.as_ptr()) }
     }
+
+    /// 0.261232：把窗口缓冲几何改成**指定尺寸**（0 = 恢复默认/跟随 Surface）。
+    ///
+    /// 返回值是 NDK 的 `int32_t`：0 成功；负数失败（此时保持原样，不影响启动）。
+    fn set_buffer_geometry(&self, w: i32, h: i32) -> i32 {
+        // format 0 = 由系统按 Surface 决定（RGBA_8888 通常即 1，但 0 更安全）。
+        unsafe { ANativeWindow_setBuffersGeometry(self.0.as_ptr(), w, h, 0) }
+    }
 }
 
 impl Drop for AndroidSurfaceWindow {
@@ -1539,6 +1560,34 @@ fn render_thread(
     //
     // 这一步是全屏版 `MainEvent::InitWindow` 里 `for_window_unsafe` 的等价物，
     // 唯一区别是窗口句柄来自参数而不是 `AndroidApp`。
+    // 0.261232：**按源分辨率提交，而不是按窗口分辨率**。
+    //
+    // 依据：231 的渲染分段 `record 1.1 · submit 3.6 · present 3.0 = 7.8ms`，
+    // submit+present 是按像素计费的；而 SWF 原生只有 1250×650，窗口是 1600×900。
+    // 把窗口缓冲改成「源宽高按同一比例缩到窗口内」（s ≈ 0.72），
+    // 填充量少 48%，画面等比缩放显示 —— 与 09 号文档的 A 方案一致。
+    //
+    // 只在「窗口比源大」时才生效；失败不影响启动。
+    {
+        let src_w = width as f64;
+        let src_h = height as f64;
+        let (win_w, win_h) = (window.width().max(1) as f64, window.height().max(1) as f64);
+        let s = (win_w / src_w).min(win_h / src_h);
+        if s > 1.02 {
+            let bw = (src_w * s).round().max(1.0) as i32;
+            let bh = (src_h * s).round().max(1.0) as i32;
+            let rc = window.set_buffer_geometry(bw, bh);
+            log::info!(
+                "SXDffle embed: 窗口缓冲按源分辨率 {}x{}（缩放 {:.3} · 原窗口 {}x{} · rc={}）",
+                bw, bh, s, win_w as i32, win_h as i32, rc
+            );
+        } else {
+            log::info!(
+                "SXDffle embed: 窗口缓冲保持原样（源 {}x{} · 窗口 {}x{}）",
+                src_w as i32, src_h as i32, win_w as i32, win_h as i32
+            );
+        }
+    }
     let mut renderer = unsafe {
         WgpuRenderBackend::<SwapChainTarget>::for_window_unsafe(
             wgpu::SurfaceTargetUnsafe::RawHandle {

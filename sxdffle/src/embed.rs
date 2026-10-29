@@ -1840,6 +1840,8 @@ fn render_thread(
     // 0.261214：切片进度跟踪 —— 连续多少轮切片没能让堆变小。
     let mut gc_no_progress = 0u32;
     let mut gc_last_phase = 0u8;
+    // 0.261230：ns/条 的分母基线（脚本累计忙时）。
+    let mut ns_instr_busy0: u64 = 0;
     let mut gc_best = usize::MAX;
     // 0.261213：GC 速率控制器状态（净增长对象/秒 + 上次采样点）。
     let mut gc_rate_at = Instant::now();
@@ -3939,17 +3941,25 @@ fn render_thread(
                             .collect();
                         log::info!("SXDffle embed: 方法画像(采样) {}", parts.join(" · "));
                     }
-                    // 0.261229：**真实 ns/条**。取本周期真实指令数，除以本周期帧总时间。
+                    // 0.261230：**真实 ns/条 —— 只除以「脚本实际在跑的时间」**。
+                    //
+                    // 229 用 15 秒墙钟去除，得到 2035ns/条 —— 那个数没有意义，
+                    // 因为游戏大部分时间在 sleep/等帧。真正的分母是 TICK_US_TOTAL 的增量。
                     {
                         let ops = ruffle_core::Player::take_real_ops();
-                        if ops > 0 {
-                            let dt_us = 15_000_000u64;
-                            let ns = dt_us as f64 * 1000.0 / ops as f64;
+                        let busy_us = TICK_US_TOTAL
+                            .load(Ordering::Relaxed)
+                            .saturating_sub(ns_instr_busy0);
+                        ns_instr_busy0 = TICK_US_TOTAL.load(Ordering::Relaxed);
+                        if ops > 0 && busy_us > 0 {
+                            let ns = busy_us as f64 * 1000.0 / ops as f64;
+                            let mops = ops as f64 / (busy_us as f64 / 1e6) / 1e6;
                             log::info!(
-                                "SXDffle embed: 真实指令 {} 万/15s（{:.0} 万/秒）· 折算 {:.0}ns/条（按 15 秒墙钟）",
+                                "SXDffle embed: 真实指令 {} 万 · 脚本忙 {:.1}s · **{:.0}ns/条** · {:.2}M 条/秒（仅脚本时间）",
                                 ops / 10_000,
-                                ops as f64 / 15.0 / 10_000.0,
-                                ns
+                                busy_us as f64 / 1e6,
+                                ns,
+                                mops
                             );
                         }
                     }

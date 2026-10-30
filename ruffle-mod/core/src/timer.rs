@@ -29,6 +29,14 @@ pub static TIMER_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub static TIMER_COUNT_BEFORE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// 0.261234：撞上 `MAX_TICKS` 上限的累计次数（= 有多少次 tick 没能把到期定时器清完）。
+static TIMER_CAP_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 取并清零「撞上限」计数。
+pub fn take_timer_cap_hits() -> u64 {
+    TIMER_CAP_HITS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `(处理前数量, 累计触发次数)`。
 pub fn timer_tick_stats() -> (usize, u64) {
     (
@@ -83,6 +91,13 @@ impl<'gc> Timers<'gc> {
             TIMER_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // SANITY: Only allow so many ticks per update.
             if tick_count > Self::MAX_TICKS {
+                // 0.261234：撞上限 = 有定时器被推迟到下一帧。
+                //
+                // 这个上限是 10 —— 如果游戏每帧到期 1,800 个定时器（战报期实测），
+                // 那么队列永远清不完，定时器会**持续延迟**，而且每帧都要重新走一遍
+                // 「取堆顶 → clone 回调 → 建 activation → 跑动作队列」。
+                // 这里只记账，不改行为：先确认撞上限的频率，再决定是抬上限还是加预算。
+                TIMER_CAP_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // Reset our time to a little bit before the nearest timer.
                 context.timers.cur_time = timer.tick_time.wrapping_sub(100);
                 break;

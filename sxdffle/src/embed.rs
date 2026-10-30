@@ -3990,6 +3990,16 @@ fn render_thread(
                             .collect();
                         log::info!("SXDffle embed: 方法画像(采样) {}", parts.join(" · "));
                     }
+                    // 0.261234：定时器是否长期撞上限（撞了 = 有回调查推迟到下一帧）。
+                    {
+                        let hits = ruffle_core::Player::take_timer_cap_hits();
+                        if hits > 0 {
+                            log::info!(
+                                "SXDffle embed: 定时器撞上限 {} 次（每帧最多 10 个 · 撞了就推迟到下一帧）",
+                                hits
+                            );
+                        }
+                    }
                     // 0.261230：**真实 ns/条 —— 只除以「脚本实际在跑的时间」**。
                     //
                     // 229 用 15 秒墙钟去除，得到 2035ns/条 —— 那个数没有意义，

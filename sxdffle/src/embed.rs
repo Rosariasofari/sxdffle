@@ -2997,6 +2997,28 @@ fn render_thread(
                 }
                 // 存活字符串：字符缓冲是普通堆分配，GC 堆字节统计看不到它。
                 // 这是「1681MB mimalloc 里只有 172MB 是 GcBox」的第一嫌疑。
+                // 0.261235：**64K-256K 档的标签归属**。
+                //
+                // 222 的碎片账里 `64K-256K +237MB` 是最大一档，比 GC slab 的浪费还多。
+                // 这一档的块是谁分配的？`alloc_bucket_tag_stats` 已经按 (档位, 标签) 记了，
+                // 只是一直没人打印。
+                {
+                    let btag = crate::alloc_bucket_tag_stats();
+                    let bucket = 6usize; // labels[6] = "64K-256K"
+                    let mut tv: Vec<(usize, usize)> = (0..btag[bucket].len())
+                        .map(|t| (t, btag[bucket][t]))
+                        .filter(|(_, b)| *b >= 8 * 1024 * 1024)
+                        .collect();
+                    tv.sort_by(|a, b| b.1.cmp(&a.1));
+                    if !tv.is_empty() {
+                        let parts: Vec<String> = tv
+                            .iter()
+                            .take(5)
+                            .map(|(t, b)| format!("{} {}MB", crate::TAG_LABELS[*t], b / (1024 * 1024)))
+                            .collect();
+                        log::info!("SXDffle embed: 64K-256K 归属 {}", parts.join(" · "));
+                    }
+                }
                 // 按大小档位的存活字节：直接回答"1.2GB 是小对象还是巨块"。
                 {
                     let stats = crate::alloc_bucket_stats();

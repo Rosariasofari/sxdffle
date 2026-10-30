@@ -4210,6 +4210,47 @@ fn render_thread(
                     }
                 }
                 let (tex_bytes, tex_count) = ruffle_render_wgpu::texture_gpu_stats();
+                // 0.261236：**战斗结束的回收窗口**。
+                //
+                // 实测一场战斗：RSS 1.55G → 3.58G（战斗中）→ 2.66G（战后），
+                // 而战前是 1.55G —— **1.1GB 没有回来**。
+                // 战后那一瞬：`AS3执行 380MB · 引擎帧 352MB · slab 388MB · kgsl 598MB`，
+                // 对象数 169 万（战前 83 万），也就是**多出 86 万个对象没被回收**。
+                //
+                // 这里做一件事：一旦检测到「纹理总量骤降」（= 战斗中加载的美术被大批释放，
+                // 说明这一场结束了），立刻做一次完整回收：丢掉解压窗口、跑两轮整堆 GC、归还内存。
+                // 然后打印回收前/后 RSS —— 这个差值直接回答：
+                //   那 1.1GB 里有多少是「GC 能收的垃圾」，有多少是「还活着的对象」。
+                {
+                    static PREV_TEX: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let cur_mb = tex_bytes / (1024 * 1024);
+                    let prev_mb = PREV_TEX.swap(cur_mb, Ordering::Relaxed);
+                    // 骤降判据：从 >250MB 掉到不足六成（战斗中美术被释放）。
+                    if prev_mb > 250 && cur_mb * 10 < prev_mb * 6 {
+                        let rss_before = rss_mb();
+                        let (wb, wc) = player
+                            .try_lock()
+                            .ok()
+                            .map(|p| p.evict_all_windows())
+                            .unwrap_or((0, 0));
+                        let mut freed = 0usize;
+                        if let Ok(mut p) = player.try_lock() {
+                            for _ in 0..2 {
+                                let (b, a) = p.force_full_gc();
+                                freed += b.saturating_sub(a);
+                            }
+                        }
+                        trim_memory("战后回收");
+                        let rss_after = rss_mb();
+                        log::info!(
+                            "SXDffle embed: **战后回收** 纹理 {}MB→{}MB · 丢窗口 {} 部/{}MB · GC 收 {} 万对象 · RSS {}MB → {}MB（回来 {}MB）",
+                            prev_mb, cur_mb, wc, wb / (1024 * 1024), freed / 10_000,
+                            rss_before, rss_after,
+                            rss_before.saturating_sub(rss_after)
+                        );
+                    }
+                }
                 let (mesh_bytes, mesh_count) = ruffle_render_wgpu::mesh_gpu_stats();
                 let tex_used = ruffle_render_wgpu::texture_used_count();
                 log::info!(

@@ -4234,6 +4234,19 @@ fn render_thread(
                             .ok()
                             .map(|p| p.evict_all_windows())
                             .unwrap_or((0, 0));
+                        // 0.261237：**按 Flash 语义回收「已 unload」的库**。
+                        //
+                        // 战前 1548MB → 战后 2661MB；其中 454MB 能被 GC 收掉，
+                        // 剩下约 1.2GB 全是可达对象 —— 它们挂在永不释放的库/域上。
+                        // 第一刀：游戏明确 unload 过的库，整条 release_contents()。
+                        // 限流 40 部/轮，避免一次摘空导致 getDefinitionByName 拿到 null。
+                        let mut purged = 0usize;
+                        let mut purged_b = 0usize;
+                        if let Ok(mut p) = player.try_lock() {
+                            let (pn, pb) = p.purge_unloaded_movies(40);
+                            purged = pn;
+                            purged_b = pb;
+                        }
                         let mut freed = 0usize;
                         if let Ok(mut p) = player.try_lock() {
                             for _ in 0..2 {
@@ -4244,8 +4257,8 @@ fn render_thread(
                         trim_memory("战后回收");
                         let rss_after = rss_mb();
                         log::info!(
-                            "SXDffle embed: **战后回收** 纹理 {}MB→{}MB · 丢窗口 {} 部/{}MB · GC 收 {} 万对象 · RSS {}MB → {}MB（回来 {}MB）",
-                            prev_mb, cur_mb, wc, wb / (1024 * 1024), freed / 10_000,
+                            "SXDffle embed: **战后回收** 纹理 {}MB→{}MB · 丢窗口 {} 部/{}MB · **摘库 {} 部/{}MB** · GC 收 {} 万对象 · RSS {}MB → {}MB（回来 {}MB）",
+                            prev_mb, cur_mb, wc, wb / (1024 * 1024), purged, purged_b / (1024 * 1024), freed / 10_000,
                             rss_before, rss_after,
                             rss_before.saturating_sub(rss_after)
                         );

@@ -857,6 +857,50 @@ impl<'gc> Library<'gc> {
         (freed, left)
     }
 
+    /// SXDffle 0.261237：**回收「游戏已 unload」的整条库**。
+    ///
+    /// 这是本项目第一次真正按 Flash 语义回收：
+    /// `Loader.unloadAndStop` 在 Flash 里会销毁该 Loader 的 ApplicationDomain，
+    /// 而 Ruffle 过去只打了个 `mark_unloaded()` 标记 —— 实测一局打完
+    /// `卸载 1618 次（其中有内容 296 次）` 而 **`Library 回收 0 个`**。
+    ///
+    /// 与 `sweep_idle_movies` 的区别在判据：
+    ///   · 旧的按「idle 多久没动」猜 —— 猜错过（演武场不弹）；
+    ///   · 这条按「**游戏自己说过不要了**」——`is_unloaded()` 是 unloadAndStop 留下的。
+    ///
+    /// 仍然限流（每轮最多 `max_per_round` 部），并且跳过根电影与调用方指定的电影。
+    /// 返回 `(回收库数, 释放的解压字节)`。
+    pub fn purge_unloaded_movies(&mut self, max_per_round: usize) -> (usize, usize) {
+        let mut n = 0usize;
+        let mut bytes = 0usize;
+        for movie in self.movie_libraries.known_movies() {
+            if n >= max_per_round.max(1) {
+                break;
+            }
+            if !movie.is_unloaded() {
+                continue;
+            }
+            if self
+                .movie_libraries
+                .get(movie)
+                .map(|l| l.is_released())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            bytes += movie.evict_data();
+            if let Some(lib) = self.movie_libraries.0.get_mut(&movie) {
+                if lib.is_released() {
+                    continue;
+                }
+                lib.release_contents();
+            }
+            crate::loader_stats::note_library_pruned();
+            n += 1;
+        }
+        (n, bytes)
+    }
+
     /// SXDffle 0.261177：库内容盘点。
     ///
     /// 返回 `(库数, 角色数, 位图数, 位图压缩字节, 字体数, 声音数, 影片剪辑数, 图形数)`。

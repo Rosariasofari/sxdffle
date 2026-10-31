@@ -4263,6 +4263,33 @@ fn render_thread(
                             rss_before.saturating_sub(rss_after)
                         );
                     }
+                    // 0.261238：**摘库不能只挂在「纹理骤降」这个边上**。
+                    //
+                    // 237 实测：那一场里纹理从没骤降过，于是 `战后回收` 一次没触发，
+                    // 整场日志里 `Library 回收 0 个` —— 代码是对的，但没被执行。
+                    // 改成常态：只要「有已 unload 的库」且 RSS 高于 1.6GB，就每 15 秒消化 40 部。
+                    {
+                        static PURGED_LIB: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        static PURGED_BYTES: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        if rss_mb() > 1600 {
+                            let (n, b) = player
+                                .try_lock()
+                                .ok()
+                                .map(|mut p| p.purge_unloaded_movies(40))
+                                .unwrap_or((0, 0));
+                            if n > 0 {
+                                let total = PURGED_LIB.fetch_add(n, Ordering::Relaxed) + n;
+                                PURGED_BYTES.fetch_add(b, Ordering::Relaxed);
+                                log::info!(
+                                    "SXDffle embed: **摘库** 本轮 {} 部/{}MB · 累计 {} 部/{}MB",
+                                    n, b / (1024 * 1024), total,
+                                    PURGED_BYTES.load(Ordering::Relaxed) / (1024 * 1024)
+                                );
+                            }
+                        }
+                    }
                 }
                 let (mesh_bytes, mesh_count) = ruffle_render_wgpu::mesh_gpu_stats();
                 let tex_used = ruffle_render_wgpu::texture_used_count();

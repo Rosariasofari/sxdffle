@@ -2878,6 +2878,18 @@ impl Player {
         crate::loader_stats::take_missing_character()
     }
 
+    /// SXDffle 0.261240：回收「自 `marker` 起没被要过角色」的库，返回 `(库数, 字节)`。
+    pub fn purge_untouched_since(&mut self, marker: u32, max_per_call: usize) -> (usize, usize) {
+        self.enter_arena_mut(|_, gc_root, _| {
+            gc_root.library.purge_untouched_since(marker, max_per_call)
+        })
+    }
+
+    /// SXDffle 0.261240：已 unload 的库数（战报结束的判据之一）。
+    pub fn unloaded_movie_count_now(&self) -> usize {
+        self.enter_arena(|_, gc_root, _| gc_root.library.unloaded_movie_count())
+    }
+
     /// SXDffle 0.261237：回收「游戏已 unload」的整条库，返回 `(库数, 字节)`。
     pub fn purge_unloaded_movies(&mut self, max_per_round: usize) -> (usize, usize) {
         self.enter_arena_mut(|_, gc_root, _| gc_root.library.purge_unloaded_movies(max_per_round))

@@ -164,6 +164,97 @@ extern "C" {
 ///
 /// `ANativeWindow_fromSurface` 会把引用计数 +1，必须配对 `ANativeWindow_release`，
 /// 否则每次打开游戏都会泄漏一块图形缓冲（表现为反复进出后 OOM）。
+/// 0.261240：战后 10 秒平滑回收窗口的状态。
+///
+/// `START_SECS` = 战报结束那一刻（用于判据）；`DEADLINE_MS` = 窗口结束时刻。
+static RECLAIM_START_SECS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static RECLAIM_DEADLINE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RECLAIM_LAST_TICK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RECLAIM_LIBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RECLAIM_RSS0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RECLAIM_GCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RECLAIM_UNLOAD0: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 每帧调用一次：维护「战报结束 → 10 秒内回收完」这条时间线。
+/// 返回 `(本轮摘掉的库数, 本轮 GC 收回的对象数)`。
+fn reclaim_window_tick(p: &mut ruffle_core::Player) -> Option<(usize, usize)> {
+    let t = now_ms();
+    let deadline = RECLAIM_DEADLINE_MS.load(Ordering::Relaxed);
+
+    // 1) 没在窗口里：每 1 秒看一眼「已 unload 的库」涨了多少，涨得多说明一场打完了。
+    if deadline == 0 {
+        static LAST_CHECK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let last = LAST_CHECK.load(Ordering::Relaxed);
+        if t.saturating_sub(last) < 1000 {
+            return None;
+        }
+        LAST_CHECK.store(t, Ordering::Relaxed);
+        let n = p.unloaded_movie_count_now();
+        let prev = RECLAIM_UNLOAD0.swap(n, Ordering::Relaxed);
+        // 战报结束：这一秒里新增 ≥30 部 unload，且 RSS 还高。
+        if n > prev && n - prev >= 30 && rss_mb() > 1500 {
+            RECLAIM_START_SECS.store(
+                ruffle_core::tag_utils::SwfMovieData::now_secs().max(1),
+                Ordering::Relaxed,
+            );
+            RECLAIM_DEADLINE_MS.store(t + 10_000, Ordering::Relaxed);
+            RECLAIM_LAST_TICK_MS.store(0, Ordering::Relaxed);
+            RECLAIM_LIBS.store(0, Ordering::Relaxed);
+            RECLAIM_GCS.store(0, Ordering::Relaxed);
+            RECLAIM_RSS0.store(rss_mb(), Ordering::Relaxed);
+            log::info!(
+                "SXDffle embed: **战后回收窗口开始** RSS {}MB · 已 unload {} 部 · 目标 10 秒",
+                rss_mb(), n
+            );
+        }
+        return None;
+    }
+
+    // 2) 窗口内：每 200ms 摘一批；第 3/7 秒补整堆 GC。
+    let last_tick = RECLAIM_LAST_TICK_MS.load(Ordering::Relaxed);
+    if t.saturating_sub(last_tick) >= 200 {
+        RECLAIM_LAST_TICK_MS.store(t, Ordering::Relaxed);
+        let marker = RECLAIM_START_SECS.load(Ordering::Relaxed);
+        let (n, _b) = p.purge_untouched_since(marker, 25);
+        RECLAIM_LIBS.fetch_add(n, Ordering::Relaxed);
+
+        let elapsed = 10_000u64.saturating_sub(deadline.saturating_sub(t));
+        let mut freed = 0usize;
+        // 第 3 秒和第 7 秒各补一次整堆（回收被摘库后变成垃圾的对象）。
+        let want_gc = (elapsed >= 3000 && RECLAIM_GCS.load(Ordering::Relaxed) == 0)
+            || (elapsed >= 7000 && RECLAIM_GCS.load(Ordering::Relaxed) == 1);
+        if want_gc {
+            let (b, a) = p.force_full_gc();
+            freed = b.saturating_sub(a);
+            RECLAIM_GCS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // 窗口结束：归还内存并总结。
+        if t >= deadline {
+            trim_memory("战后10秒回收");
+            let rss0 = RECLAIM_RSS0.load(Ordering::Relaxed);
+            let rss1 = rss_mb();
+            log::info!(
+                "SXDffle embed: **战后 10 秒回收完成** 摘库 {} 部 · 整堆 {} 次 · RSS {}MB → {}MB（回来 {}MB）",
+                RECLAIM_LIBS.load(Ordering::Relaxed),
+                RECLAIM_GCS.load(Ordering::Relaxed),
+                rss0, rss1,
+                rss0.saturating_sub(rss1)
+            );
+            RECLAIM_DEADLINE_MS.store(0, Ordering::Relaxed);
+        }
+        return Some((n, freed));
+    }
+    None
+}
+
 /// 当前进程 RSS（MB）。`/proc/self/statm` 第二列是常驻页数（页 4KB）。
 fn rss_mb() -> u64 {
     if let Ok(s) = std::fs::read_to_string("/proc/self/statm") {
@@ -2156,6 +2247,22 @@ fn render_thread(
                 gc_pump_dry = 0;
                 if gc_pump_floor > 1_500_000 {
                     gc_pump_floor = 1_500_000;
+                }
+            }
+            // 0.261240：**战后 10 秒平滑回收窗口**。
+            //
+            // 需求：战报结束后 10 秒内把内存收回战前，而且不能卡。
+            // 239 的做法是「每 15 秒摘 40 部 + 最近 60 秒用过就不摘」——
+            // 60 秒的保护期直接让 10 秒目标不可能实现。
+            //
+            // 这里改成**相对时间点**的判据 + 每 200ms 一批：
+            //   · 战报结束那一刻记下 marker（秒）
+            //   · 之后只要某个库「自 marker 起一次都没被要过角色」，就摘掉
+            //   · 每 200ms 摘一批（25 部），10 秒 ≈ 50 批 ≈ 1250 部容量
+            //   · 第 3 秒、第 7 秒各跑一次整堆 GC，第 10 秒归还内存并打一行总结
+            if let Some((nb, nf)) = reclaim_window_tick(&mut p) {
+                if nb > 0 || nf > 0 {
+                    log::debug!("reclaim tick 摘 {} 部 / GC 收 {} 对象", nb, nf);
                 }
             }
             {

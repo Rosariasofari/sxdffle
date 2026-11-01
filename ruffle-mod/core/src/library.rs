@@ -141,6 +141,11 @@ impl<'gc> MovieLibrary<'gc> {
         t != 0 && now.saturating_sub(t) < secs
     }
 
+    /// 0.261240：最后一次被要角色的时刻（0 = 从没被要过）。
+    pub fn last_char_use_secs(&self) -> u32 {
+        self.last_char_use.get()
+    }
+
     /// SXDffle：库里是否存在「时间轴角色」（DefineSprite 解析出来的 MovieClip）。
     ///
     /// 纯图集/纯形状的 SWF 在 preload 完成后永远不需要再读字节
@@ -923,6 +928,47 @@ impl<'gc> Library<'gc> {
                 .map(|l| l.is_released())
                 .unwrap_or(false)
             {
+                continue;
+            }
+            bytes += movie.evict_data();
+            if let Some(lib) = self.movie_libraries.0.get_mut(&movie) {
+                if lib.is_released() {
+                    continue;
+                }
+                lib.release_contents();
+            }
+            crate::loader_stats::note_library_pruned();
+            n += 1;
+        }
+        (n, bytes)
+    }
+
+    /// SXDffle 0.261240：**回收「自 marker 之后一次都没被要过角色」的库**。
+    ///
+    /// 判据不再是「多久没用」（任意阈值都会误伤），而是**相对一个时间点**：
+    /// 战报结束那一刻记下 `marker`，此后 10 秒内只要没被要过角色，就说明
+    /// 「这一场结束后它确实没再参与」，可以安全摘掉。
+    ///
+    /// `max_per_call` 用来把回收摊平（每 200ms 摘一批），避免一次清空造成卡顿。
+    /// 返回 `(摘掉的库数, 释放的解压字节)`。
+    pub fn purge_untouched_since(&mut self, marker: u32, max_per_call: usize) -> (usize, usize) {
+        if marker == 0 || max_per_call == 0 {
+            return (0, 0);
+        }
+        let mut n = 0usize;
+        let mut bytes = 0usize;
+        for movie in self.movie_libraries.known_movies() {
+            if n >= max_per_call {
+                break;
+            }
+            let Some(lib) = self.movie_libraries.get(movie) else {
+                continue;
+            };
+            if lib.is_released() {
+                continue;
+            }
+            // 自 marker 之后被要过角色 → 不能摘。
+            if lib.last_char_use_secs() >= marker {
                 continue;
             }
             bytes += movie.evict_data();

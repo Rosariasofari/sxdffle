@@ -62,6 +62,22 @@ pub fn note_unload() {
     UNLOADS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// 0.261239：**「摘库摘过头」的计数器**。
+///
+/// 每出现一次 `Tried to instantiate a non-registered character ID` 就 +1。
+/// 238 实测 5,042 次 —— 这是判断摘库是否伤到游戏的**唯一客观指标**。
+static MISSING_CHARACTER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub fn note_missing_character() {
+    MISSING_CHARACTER.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 取并清零「角色缺失」次数。
+pub fn take_missing_character() -> usize {
+    MISSING_CHARACTER.swap(0, Ordering::Relaxed)
+}
+
 /// 卸载时若确实有内容被移除。
 pub fn note_unload_content(bytes: usize) {
     UNLOADS_WITH_CONTENT.fetch_add(1, Ordering::Relaxed);

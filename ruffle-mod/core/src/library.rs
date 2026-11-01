@@ -104,6 +104,13 @@ pub struct MovieLibrary<'gc> {
     ///
     /// 保留骨架后 domain 一直在，角色表和纹理照样能放掉。
     released: bool,
+    /// 0.261239：**最后一次被实例化/查角色**（进程内秒数）。
+    ///
+    /// 238 的实测暴露了问题：`Library 回收 300 个` 之后出现 5,042 条
+    /// `Tried to instantiate a non-registered character ID 5272` —— 说明游戏
+    /// 还在从那些「已 unload」的库里实例化角色。
+    /// 这个时间戳让摘库多一条硬条件：**最近 N 秒还被要过角色的库不摘**。
+    last_char_use: std::cell::Cell<u32>,
 }
 
 impl<'gc> MovieLibrary<'gc> {
@@ -117,7 +124,21 @@ impl<'gc> MovieLibrary<'gc> {
             fonts: Default::default(),
             avm2_domain: None,
             released: false,
+            last_char_use: std::cell::Cell::new(0),
         }
+    }
+
+    /// 0.261239：记一次「角色被要过」。
+    #[inline]
+    fn touch(&self) {
+        self.last_char_use
+            .set(SwfMovieData::now_secs().max(1));
+    }
+
+    /// 0.261239：最近 `secs` 秒内是否被要过角色。
+    pub fn used_within(&self, now: u32, secs: u32) -> bool {
+        let t = self.last_char_use.get();
+        t != 0 && now.saturating_sub(t) < secs
     }
 
     /// SXDffle：库里是否存在「时间轴角色」（DefineSprite 解析出来的 MovieClip）。
@@ -220,8 +241,10 @@ impl<'gc> MovieLibrary<'gc> {
         mc: &Mutation<'gc>,
     ) -> Option<DisplayObject<'gc>> {
         if let Some(&character) = self.characters.get(&id) {
+            self.touch();
             self.instantiate_display_object(id, character, mc)
         } else {
+            crate::loader_stats::note_missing_character();
             tracing::error!("Tried to instantiate a non-registered character ID {id}");
             None
         }
@@ -878,6 +901,20 @@ impl<'gc> Library<'gc> {
                 break;
             }
             if !movie.is_unloaded() {
+                continue;
+            }
+            // 0.261239：**最近 60 秒还被要过角色的库，不摘**。
+            //
+            // 238 摘了 300 部，然后出现 5,042 次 `non-registered character` ——
+            // 游戏仍在从这些库实例化角色。这条硬条件把它挡回去：
+            // 「unload 过」只说明 Loader 释放了，不代表游戏不再引用其中的符号。
+            let now = SwfMovieData::now_secs();
+            let recently_used = self
+                .movie_libraries
+                .get(movie)
+                .map(|l| l.used_within(now, 60))
+                .unwrap_or(false);
+            if recently_used {
                 continue;
             }
             if self

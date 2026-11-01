@@ -2873,6 +2873,11 @@ impl Player {
     ///
     /// 实测 320 万对象一整轮要 1.0~1.2 秒，期间画面完全停住；
     /// 拆成四次、每帧跑一次，卡顿降到 250ms 级，用户几乎无感。
+    /// SXDffle 0.261239：取并清零「角色缺失」次数（摘库是否伤到游戏的唯一客观指标）。
+    pub fn take_missing_character() -> usize {
+        crate::loader_stats::take_missing_character()
+    }
+
     /// SXDffle 0.261237：回收「游戏已 unload」的整条库，返回 `(库数, 字节)`。
     pub fn purge_unloaded_movies(&mut self, max_per_round: usize) -> (usize, usize) {
         self.enter_arena_mut(|_, gc_root, _| gc_root.library.purge_unloaded_movies(max_per_round))

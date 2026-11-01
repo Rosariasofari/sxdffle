@@ -4263,6 +4263,16 @@ fn render_thread(
                             rss_before.saturating_sub(rss_after)
                         );
                     }
+                    // 0.261239：**角色缺失计数** —— 摘库有没有伤到游戏，只看这一个数。
+                    {
+                        let miss = ruffle_core::Player::take_missing_character();
+                        if miss > 0 {
+                            log::warn!(
+                                "SXDffle embed: **角色缺失 {} 次/15s**（摘库伤到游戏了，需回退或加白名单）",
+                                miss
+                            );
+                        }
+                    }
                     // 0.261238：**摘库不能只挂在「纹理骤降」这个边上**。
                     //
                     // 237 实测：那一场里纹理从没骤降过，于是 `战后回收` 一次没触发，

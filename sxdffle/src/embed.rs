@@ -2265,6 +2265,40 @@ fn render_thread(
                     log::debug!("reclaim tick 摘 {} 部 / GC 收 {} 对象", nb, nf);
                 }
             }
+            // 0.261241：**空闲时的整堆 GC —— 主城 1.6GB 里有一大半是「没人催就不收」的垃圾**。
+            //
+            // 实测主城（238，10:08）：`GC 548 万对象 / 债务 0`。
+            // 我们的回收是**债务驱动**的：没有分配就不欠债，不欠债就不回收。
+            // 而 Flash 的 GC 是按时间和堆压力触发的。
+            // 于是「停下来看风景」的时候，我们手里攥着几百万个已经死掉的对象。
+            //
+            // 这里补上：**空闲超过 1.5 秒且 RSS > 1.1GB 时，每 6 秒做一次整堆**。
+            // 空闲时做整堆不会影响观感（本来就没在渲染新帧）。
+            {
+                static LAST_IDLE_GC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                static IDLE_GC_DONE: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let idle_for = last_present.elapsed();
+                let t = now_ms();
+                let last = LAST_IDLE_GC.load(Ordering::Relaxed);
+                if idle_for >= Duration::from_millis(1500)
+                    && t.saturating_sub(last) >= 6000
+                    && rss_mb() > 1100
+                {
+                    LAST_IDLE_GC.store(t, Ordering::Relaxed);
+                    let (b, a) = p.force_full_gc();
+                    let n = b.saturating_sub(a);
+                    IDLE_GC_DONE.fetch_add(1, Ordering::Relaxed);
+                    if n > 10_000 {
+                        log::info!(
+                            "SXDffle embed: **空闲整堆 GC** {} → {} 个对象（收 {} 万 · 第 {} 次 · RSS {}MB）",
+                            b, a, n / 10_000,
+                            IDLE_GC_DONE.load(Ordering::Relaxed),
+                            rss_mb()
+                        );
+                    }
+                }
+            }
             {
                 let (c, _) = p.gc_stats();
                 // 0.261213：**按「净增长速率」给额度，不再按绝对堆大小分档**。

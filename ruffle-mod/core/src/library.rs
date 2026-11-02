@@ -967,8 +967,18 @@ impl<'gc> Library<'gc> {
             if lib.is_released() {
                 continue;
             }
-            // 自 marker 之后被要过角色 → 不能摘。
-            if lib.last_char_use_secs() >= marker {
+            // 0.261243：**只摘「从没被实例化过」的库**。
+            //
+            // 241/242 实测：按 marker 摘（战后没再要过）能拿回 1000MB，
+            // 但同一场出现 `角色缺失 144 → 698 次/15s` —— 游戏会在更晚的时候
+            // 才去实例化那些「当时没要过」的符号。
+            //
+            // 换成更硬的判据：**这个库从加载到现在一次都没被实例化过**。
+            // 这类是纯定义库（只给 getDefinitionByName 用）或没走到的分支，
+            // 占的正是压缩字节（669MB→112MB 的主因），收益大、风险小得多。
+            // 被实例化过一次的库，永远保留它的角色表。
+            let _ = marker;
+            if lib.last_char_use_secs() != 0 {
                 continue;
             }
             bytes += movie.evict_data();

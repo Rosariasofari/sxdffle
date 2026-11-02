@@ -174,6 +174,8 @@ static RECLAIM_LIBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 static RECLAIM_RSS0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RECLAIM_GCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static RECLAIM_UNLOAD0: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 0.261242：摘库是否被「角色缺失」自动刹车。
+static PURGE_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -222,7 +224,11 @@ fn reclaim_window_tick(p: &mut ruffle_core::Player) -> Option<(usize, usize)> {
     if t.saturating_sub(last_tick) >= 200 {
         RECLAIM_LAST_TICK_MS.store(t, Ordering::Relaxed);
         let marker = RECLAIM_START_SECS.load(Ordering::Relaxed);
-        let (n, _b) = p.purge_untouched_since(marker, 25);
+        let (n, _b) = if PURGE_PAUSED.load(Ordering::Relaxed) {
+            (0, 0)
+        } else {
+            p.purge_untouched_since(marker, 25)
+        };
         RECLAIM_LIBS.fetch_add(n, Ordering::Relaxed);
 
         let elapsed = 10_000u64.saturating_sub(deadline.saturating_sub(t));
@@ -4384,7 +4390,11 @@ fn render_thread(
                         let mut purged = 0usize;
                         let mut purged_b = 0usize;
                         if let Ok(mut p) = player.try_lock() {
-                            let (pn, pb) = p.purge_unloaded_movies(40);
+                            let (pn, pb) = if PURGE_PAUSED.load(Ordering::Relaxed) {
+                                (0, 0)
+                            } else {
+                                p.purge_unloaded_movies(40)
+                            };
                             purged = pn;
                             purged_b = pb;
                         }
@@ -4404,15 +4414,30 @@ fn render_thread(
                             rss_before.saturating_sub(rss_after)
                         );
                     }
-                    // 0.261239：**角色缺失计数** —— 摘库有没有伤到游戏，只看这一个数。
+                    // 0.261239/0.261242：**角色缺失既是仪表盘，也是刹车**。
+                    //
+                    // 241 实测：10 秒回收拿回 1051MB（漂亮），但同一场里出现
+                    // `角色缺失 42 次/15s` —— 摘掉的库里有游戏之后还要用的符号。
+                    // 在「懒重建」做出来之前，先让它**自动退避**：
+                    //   一旦出现缺失，暂停摘库 120 秒，并把这个状态打进日志。
+                    // 这样内存收益只在「摘得干净」的场景下发生，不会持续伤游戏。
                     {
+                        static PURGE_PAUSE_UNTIL: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
                         let miss = ruffle_core::Player::take_missing_character();
                         if miss > 0 {
+                            let until = now_ms() + 120_000;
+                            PURGE_PAUSE_UNTIL.store(until, Ordering::Relaxed);
                             log::warn!(
-                                "SXDffle embed: **角色缺失 {} 次/15s**（摘库伤到游戏了，需回退或加白名单）",
+                                "SXDffle embed: **角色缺失 {} 次/15s** → 暂停摘库 120 秒（等懒重建落地）",
                                 miss
                             );
                         }
+                        // 把「是否暂停」暴露给摘库逻辑用。
+                        PURGE_PAUSED.store(
+                            now_ms() < PURGE_PAUSE_UNTIL.load(Ordering::Relaxed),
+                            Ordering::Relaxed,
+                        );
                     }
                     // 0.261238：**摘库不能只挂在「纹理骤降」这个边上**。
                     //
@@ -4428,7 +4453,13 @@ fn render_thread(
                             let (n, b) = player
                                 .try_lock()
                                 .ok()
-                                .map(|mut p| p.purge_unloaded_movies(40))
+                                .map(|mut p| {
+                                    if PURGE_PAUSED.load(Ordering::Relaxed) {
+                                        (0, 0)
+                                    } else {
+                                        p.purge_unloaded_movies(40)
+                                    }
+                                })
                                 .unwrap_or((0, 0));
                             if n > 0 {
                                 let total = PURGED_LIB.fetch_add(n, Ordering::Relaxed) + n;

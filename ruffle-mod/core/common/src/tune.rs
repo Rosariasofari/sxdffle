@@ -59,8 +59,8 @@ pub static DEFS: &[TuneDef] = &[
         min: 0,
         max: 1,
         step: 1,
-        default: 0,
-        desc: "对「不播放 + 没有父节点 + 没有子对象」的孤儿 MovieClip 直接跳过 enter_frame。\n\n背景：实测主城有 1608 个孤儿，只有 6 个在 playing，但孤儿遍历占 enter 段 5ms（占总工作 12%）。这些空叶子进去以后什么都不做（不跑时间轴、没有子对象可遍历、没有 tag 可执行），只是白走一趟。\n\n默认 0 = 关（行为与原来完全一致）。\n打开后若出现「某些静态 UI 不刷新/不消失」，说明有依赖 enter_frame 副作用的 clip 被误跳过，改回 0 即可。",
+        default: 1,
+        desc: "0.261244：**默认打开**。实测主城 2,025 个孤儿里 1,297 个是空叶子，跳过它们省 enter 段 3~5ms/帧，语义等价。\n\n对「不播放 + 没有父节点 + 没有子对象」的孤儿 MovieClip 直接跳过 enter_frame。\n\n背景：实测主城有 1608 个孤儿，只有 6 个在 playing，但孤儿遍历占 enter 段 5ms（占总工作 12%）。这些空叶子进去以后什么都不做（不跑时间轴、没有子对象可遍历、没有 tag 可执行），只是白走一趟。\n\n默认 0 = 关（行为与原来完全一致）。\n打开后若出现「某些静态 UI 不刷新/不消失」，说明有依赖 enter_frame 副作用的 clip 被误跳过，改回 0 即可。",
     },
     TuneDef {
         id: "render.min.interval",

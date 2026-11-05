@@ -231,6 +231,14 @@ impl<'gc> Domain<'gc> {
         None
     }
 
+    /// SXDffle 0.261251：**这个域里挂了多少个类定义**（只读，用于「域盘点」）。
+    ///
+    /// 总纲 66 的 ④-1：先把「每个域到底挂了多少东西」量出来，
+    /// 才谈得上 ④-2「域销毁」的验收线。这里不改变任何行为。
+    pub fn class_count(self) -> usize {
+        self.0.cell.borrow().classes.iter().count()
+    }
+
     pub fn get_class(
         self,
         context: &mut UpdateContext<'gc>,

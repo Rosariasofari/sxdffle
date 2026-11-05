@@ -2885,6 +2885,16 @@ impl Player {
         })
     }
 
+    /// SXDffle 0.261252：摘掉已死域（总纲 ④-2）。`dry_run=true` 只统计不动手。
+    pub fn destroy_dead_domains(&mut self, dry_run: bool) -> (usize, usize) {
+        self.enter_arena_mut(|_, gc_root, _| gc_root.library.destroy_dead_domains(dry_run))
+    }
+
+    /// SXDffle 0.261251：域盘点（总纲 ④-1，只观测）。
+    pub fn domain_stats(&self, top: usize) -> Vec<(String, usize, usize, bool)> {
+        self.enter_arena(|_, gc_root, _| gc_root.library.domain_stats(top))
+    }
+
     /// SXDffle 0.261240：已 unload 的库数（战报结束的判据之一）。
     pub fn unloaded_movie_count_now(&self) -> usize {
         self.enter_arena(|_, gc_root, _| gc_root.library.unloaded_movie_count())

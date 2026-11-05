@@ -201,7 +201,7 @@ fn reclaim_window_tick(p: &mut ruffle_core::Player) -> Option<(usize, usize)> {
         let n = p.unloaded_movie_count_now();
         let prev = RECLAIM_UNLOAD0.swap(n, Ordering::Relaxed);
         // 战报结束：这一秒里新增 ≥30 部 unload，且 RSS 还高。
-        if n > prev && n - prev >= 30 && rss_mb() > 1500 {
+        if n > prev && n - prev >= 30 && anon_mb_cached() > 1500 {
             RECLAIM_START_SECS.store(
                 ruffle_core::tag_utils::SwfMovieData::now_secs().max(1),
                 Ordering::Relaxed,
@@ -271,6 +271,112 @@ fn rss_mb() -> u64 {
         }
     }
     0
+}
+
+/// 0.261245：**把 RSS 拆成「匿名（真占用）」和「文件（可丢弃）」**。
+///
+/// 起因：任务管理器里雷电只占 835MB 工作集，而我们报 1438MB。查下来是三个口径
+/// （工作集 / 提交 / RSS）不同，不是谁错了。但它暴露了一个真问题：
+/// 我们的 RSS 里含**SWF 窗口的 mmap 文件页**，内核可以随时丢弃、需要时重读，
+/// 这部分不该算作内存压力。
+///
+/// 取法：
+///   1. `/proc/self/smaps_rollup`（内核 ≥4.14）直接给 RssAnon/RssFile；
+///   2. 老内核没有这个文件，就自己扫 `/proc/self/smaps`：
+///      映射头 `addr perms offset dev inode [path]`，**没有 path 的就是匿名页**。
+///      1.6GB 进程大约 5~20ms，只在 15 秒采样时调用，可以接受。
+/// 返回 `(匿名 MB, 文件 MB)`；取不到就返回 `None`。
+fn rss_anon_file_mb() -> Option<(u64, u64)> {
+    if let Ok(s) = std::fs::read_to_string("/proc/self/smaps_rollup") {
+        let mut anon = None;
+        let mut file = None;
+        for line in s.lines() {
+            let (k, v) = match line.split_once(':') {
+                Some(x) => x,
+                None => continue,
+            };
+            let kb = v.trim().split_whitespace().next()?.parse::<u64>().ok()?;
+            match k {
+                "RssAnon" => anon = Some(kb),
+                "RssFile" => file = Some(kb),
+                _ => {}
+            }
+        }
+        if let (Some(a), Some(f)) = (anon, file) {
+            return Some((a / 1024, f / 1024));
+        }
+    }
+    // 老内核：自己扫。
+    let s = std::fs::read_to_string("/proc/self/smaps").ok()?;
+    let mut anon_kb = 0u64;
+    let mut file_kb = 0u64;
+    let mut cur_is_file = false;
+    for line in s.lines() {
+        // 映射头：以十六进制地址开头，最后一列（若有）是路径。
+        let is_header = line.as_bytes().first().is_some_and(|c| c.is_ascii_hexdigit())
+            && line.contains("--");
+        if is_header {
+            let mut it = line.split_whitespace();
+            let _addr = it.next();
+            let _perms = it.next();
+            let _off = it.next();
+            let _dev = it.next();
+            let _ino = it.next();
+            // 0.261245：只有**真正的磁盘文件**才算 file-backed（可丢弃）。
+            //
+            // 与 `dumpsys meminfo` 对照后发现：`[anon:mimalloc]`（方括号伪映射）、
+            // `/dev/kgsl-3d0`（GPU）、`/memfd:`（匿名共享）在 dumpsys 里都被算进
+            // `Unknown Private Dirty` —— 也就是**不可丢弃**。
+            // 一开始我只看「有没有路径列」，把这 1.1GB 全错判成「文件页」，
+            // 真去优化就会南辕北辙。所以这里按前缀白名单判。
+            cur_is_file = match it.next() {
+                Some(p) => {
+                    !p.starts_with('[')
+                        && !p.starts_with("/dev/")
+                        && !p.starts_with("/memfd:")
+                        && !p.starts_with("/dmabuf")
+                        && (p.starts_with('/') || p.contains(".swf"))
+                }
+                None => false,
+            };
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Rss:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|x| x.parse::<u64>().ok()) {
+                if cur_is_file {
+                    file_kb += kb;
+                } else {
+                    anon_kb += kb;
+                }
+            }
+        }
+    }
+    if anon_kb + file_kb > 0 {
+        Some((anon_kb / 1024, file_kb / 1024))
+    } else {
+        None
+    }
+}
+
+/// 0.261246：**带缓存的匿名 RSS**（供各种阈值判断用）。
+///
+/// `smaps` 全扫一次 5~20ms，不能每帧调用；但阈值判断需要「真占用」而不是
+/// 「总 RSS（含可丢弃文件页）」。这里 2 秒缓存一次。
+fn anon_mb_cached() -> u64 {
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<(u64, u64)>> = OnceLock::new();
+    let m = CACHE.get_or_init(|| Mutex::new((0, 0)));
+    let now = now_ms();
+    if let Ok(mut g) = m.lock() {
+        if g.0 != 0 && now.saturating_sub(g.0) < 2000 {
+            return g.1;
+        }
+        let a = rss_anon_file_mb().map(|(a, _)| a).unwrap_or_else(rss_mb);
+        *g = (now, a);
+        return a;
+    }
+    rss_mb()
 }
 
 extern "C" {
@@ -1737,7 +1843,12 @@ fn render_thread(
         cookie,
         future_spawner,
         None,
-        true,
+        // 0.261249：**跟随站点协议，不再无条件升级 HTTPS**。
+        //
+        // 蜘蛛游戏平台的 `start.swf` 在 http 页面里，我们把它升成 https 去抓，
+        // 该站 https 不通 → `error sending request`，游戏按钮永远打不开。
+        // 规则：入口是 https 才升级（相对链接继承 https），入口是 http 就保持 http。
+        movie_url.scheme() == "https",
         Default::default(),
         SocketMode::Allow,
         Rc::new(PlayingContent::DirectFile(ContentDescriptor::new_remote(
@@ -2289,7 +2400,7 @@ fn render_thread(
                 let last = LAST_IDLE_GC.load(Ordering::Relaxed);
                 if idle_for >= Duration::from_millis(1500)
                     && t.saturating_sub(last) >= 6000
-                    && rss_mb() > 1100
+                    && anon_mb_cached() > 1100
                 {
                     LAST_IDLE_GC.store(t, Ordering::Relaxed);
                     let (b, a) = p.force_full_gc();
@@ -2845,6 +2956,16 @@ fn render_thread(
                                 // 现在改成和其它维护工作一样的**时间预算切片**：
                                 // 每帧最多 3ms，Sched 按实测单价反算对象数，
                                 // 一直切到 RSS 落到水位以下为止。
+                                // 0.261265：**加载风暴期让路**。
+                                //
+                                // 场景切换时游戏会连拉几十个模块 SWF（实测一次切场景 40+ 个），
+                                // 这段时间再做 GC 切片/纹理撤下，会把单帧推到 400~600ms；
+                                // 游戏自己的切场景超时一到就退回主世界（「点宗门仙境又弹回去」）。
+                                // 所以：最近 1.2 秒内有 SWF 载入 → 本帧完全不做 GC 切片。
+                                let bursting = ruffle_common::tag_utils::ms_since_last_swf_load() < 1200;
+                                if bursting {
+                                    continue;
+                                }
                                 let slice = sched.gc_slice_objects(3_000);
                                 let t_gc = std::time::Instant::now();
                                 let (b, a) = pl.pump_gc(slice);
@@ -3511,6 +3632,41 @@ fn render_thread(
                             cm,
                             cg
                         );
+                        // 0.261251：**域盘点**（总纲 ④-1）。
+                        //
+                        // 每个 ApplicationDomain 挂了多少类定义 —— 这是 ④-2「域销毁」
+                        // 的验收线：战报结束后这些数字应当塌下去，而不是一直挂着。
+                        let ds = p.domain_stats(5);
+                        if !ds.is_empty() {
+                            let mut s = String::new();
+                            for (name, classes, chars, released) in &ds {
+                                s.push_str(&format!(
+                                    "{}={}类/{}角色{} | ",
+                                    name,
+                                    classes,
+                                    chars,
+                                    if *released { "(已释放)" } else { "" }
+                                ));
+                            }
+                            log::info!("SXDffle embed: 域盘点 TOP5 {}", s.trim_end_matches(" | "));
+                        }
+                        // 0.261252：总纲 ④-2。
+                        //
+                        // 旋钮关着时只做 dry_run（统计「如果摘，会摘掉几个域/几个类」），
+                        // 让我们在**不冒任何风险**的前提下看到收益上限；
+                        // 打开时才真的把 avm2_domain 置 None。
+                        {
+                            let on = ruffle_common::tune::get(ruffle_common::tune::GC_DOMAIN_DESTROY) != 0;
+                            let (dn, dc) = p.destroy_dead_domains(!on);
+                            if dn > 0 {
+                                log::info!(
+                                    "SXDffle embed: 域销毁 候选 {} 个 / {} 类定义（{}）",
+                                    dn,
+                                    dc,
+                                    if on { "已摘除" } else { "dry-run / 旋钮关闭" }
+                                );
+                            }
+                        }
                         let (an, ab) = ruffle_core::audio_stats();
                         if an > 0 {
                             log::info!(
@@ -4315,7 +4471,9 @@ fn render_thread(
                     // 逐张判 idle 的问题：战报里 3,000+ 张图彼此交织，总有几张
                     // 「几分钟前画过一次」，于是整批永远撤不干净（实测仍持有 400~600 张）。
                     // 改成先看这部电影的时间轴/字节有没有停下来。
-                    if advancing {
+                    // 0.261265：加载风暴期同样不动纹理（撤纹理要析构 GPU 资源，会抢渲染时间）。
+                    let load_bursting = ruffle_common::tag_utils::ms_since_last_swf_load() < 1500;
+                    if advancing && !load_bursting {
                         let cold_idle = 30u32;
                         let r = player
                             .try_lock()
@@ -4449,7 +4607,7 @@ fn render_thread(
                             std::sync::atomic::AtomicUsize::new(0);
                         static PURGED_BYTES: std::sync::atomic::AtomicUsize =
                             std::sync::atomic::AtomicUsize::new(0);
-                        if rss_mb() > 1600 {
+                        if anon_mb_cached() > 1600 {
                             let (n, b) = player
                                 .try_lock()
                                 .ok()
@@ -4737,10 +4895,14 @@ fn render_thread(
                 // 实际上 173 有 1890MB 被压进 zram —— 真实工作集是 4726MB，比 174 的 3560MB 更大。
                 // 只看 RSS，换出越多的版本反而显得越省。
                 let (_, _, sw_mb) = mem_smaps_mb_cached();
+                // 0.261245：把 RSS 拆成匿名（真占用）与文件（可丢弃）。
+                let (anon_mb, file_mb) = rss_anon_file_mb().unwrap_or((0, 0));
                 log::info!(
-                    "SXDffle embed: 运行中 RSS {}MB（峰值 {}MB）+ Swap {}MB = 合计 {}MB · 已渲染 {} 帧 · GC {} 个/债务 {:.0} · 位图 {} 个/{}MB · 泵 {} 批",
+                    "SXDffle embed: 运行中 RSS {}MB（峰值 {}MB）· 匿名 {}MB · 文件 {}MB（可丢弃）· Swap {}MB = 合计 {}MB · 已渲染 {} 帧 · GC {} 个/债务 {:.0} · 位图 {} 个/{}MB · 泵 {} 批",
                     mb,
                     peak_rss_mb(),
+                    anon_mb,
+                    file_mb,
                     sw_mb,
                     mb + sw_mb,
                     frames.load(Ordering::Relaxed),

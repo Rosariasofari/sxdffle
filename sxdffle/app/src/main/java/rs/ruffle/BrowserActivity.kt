@@ -13,6 +13,7 @@ import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.WebResourceResponse
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -30,7 +31,12 @@ import androidx.core.content.FileProvider
 import androidx.core.view.doOnLayout
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.charset.Charset
 import kotlin.math.abs
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -74,6 +80,17 @@ class BrowserActivity : AppCompatActivity() {
      */
     private val flashSpoofScript: String by lazy { readAsset("sxdffle_flash_spoof.js") }
 
+    /**
+     * 0.261250：要写进 HTML 的脚本（spoof + 扫描）。
+     *
+     * 两者都要：spoof 让页面相信有 Flash，扫描脚本负责把 <embed> 变成可点的遮罩。
+     * 包在 try/catch 里——页面若在非常早的阶段执行，任何一行抛错都不该拖垮整页。
+     */
+    private val injectedHtmlScript: String by lazy {
+        "(function(){try{" + flashSpoofScript + "}catch(e){}})();" +
+            "(function(){try{" + injectScript + "}catch(e){}})();"
+    }
+
     private fun readAsset(name: String): String = try {
         assets.open(name).bufferedReader().use { it.readText() }
     } catch (e: Exception) {
@@ -97,6 +114,19 @@ class BrowserActivity : AppCompatActivity() {
 
     /** 最近几次提升的时间戳（限流用） */
     private val promoteTimes = ArrayDeque<Long>()
+    /** 0.261259：入口页兜底接管的上次尝试时刻（限流用）。 */
+    private var lastNativeEntryTry = 0L
+
+    /** 0.261260：HTML 重写注入开关（默认关；入口页由「兜底接管」负责）。 */
+    private val htmlRewriteEnabled = false
+
+    /** 0.261262：从任意帧的请求里观测到的游戏入口页（login_api）。 */
+    @Volatile private var pendingEntryUrl: String? = null
+
+    /** 0.261263：**在 UI 线程缓存的 UA**。
+     *  `webView.settings` 只能在 UI 线程访问；后台线程读它会抛异常，
+     *  这就是「入口页兜底：抓取失败」真正的原因（10ms 就失败）。 */
+    @Volatile private var uaCached: String = "Mozilla/5.0 (Linux; Android 13)"
 
     /** 是否已因频繁提升而暂停（避免日志刷屏） */
     private var promotePaused = false
@@ -353,6 +383,19 @@ class BrowserActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
+        // 0.261253：**打开 WebView 远程调试**。
+        //
+        // 起因：蜘蛛平台的游戏页在打开后弹「引擎识别不到」，而它的加载逻辑在
+        // 外部 JS 里、且需要登录态，宿主侧抓不到。没有调试通道就只能瞎猜。
+        // 打开后可以：
+        //   adb forward tcp:9222 localabstract:webview_devtools_remote_<pid>
+        //   http://127.0.0.1:9222/json  → 用 CDP 直接在该帧里跑 JS，
+        //   读出「它到底检查了什么」以及真实的游戏 SWF 地址。
+        //
+        // 仅开发包（包名 com.sxd.sxdffle.dev）打开，正式包不受影响。
+        if (packageName.endsWith(".dev")) {
+            WebView.setWebContentsDebuggingEnabled(true)
+        }
         val s = webView.settings
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
@@ -421,7 +464,42 @@ class BrowserActivity : AppCompatActivity() {
             }
         }
 
+        startEntryWatcher()
+
         webView.webViewClient = object : WebViewClient() {
+            /**
+             * 0.261250：**HTML 重写注入**（覆盖 iframe）。
+             *
+             * 起因：蜘蛛游戏 1520 服的入口链里，`game.php` 用 iframe 装了 s1520 域，
+             * 那页再跳回平台首页，于是**平台首页跑在 iframe 里**；它做 Flash 探测时
+             * 拿不到我们的 spoof（`addDocumentStartJavaScript` 在这个 WebView 上不可用，
+             * 退化路径只注入顶层），直接弹「您flash Player出现问题」。
+             *
+             * 做法：对 `text/html` 响应在**返回给 WebView 之前**把 spoof 脚本塞进 <head>。
+             * 这样主框架、iframe、甚至 document.write 出来的文档都覆盖得到。
+             *
+             * 只在这几种情况下放行原响应：非 html、非 http(s)、体积过大、请求失败。
+             * 编码按响应头 charset 走（该站是 gbk）。
+             */
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                // 0.261262：**只观测、不修改**。
+                //
+                // login_api 可能出现在顶层，也可能只出现在 iframe 里；
+                // 后者主框架的 onPageFinished 永远等不到，所以在这里把 URL 记下来，
+                // 由定时器统一接管（见 tryOpenPendingEntry）。
+                runCatching {
+                    val u = request?.url?.toString() ?: return@runCatching
+                    if (Regex("(?i)login_api").containsMatchIn(u)) {
+                        if (pendingEntryUrl != u) logToFile("观测到入口页: ${'$'}u")
+                        pendingEntryUrl = u
+                    }
+                }
+                return interceptAndInject(request)
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 // 页面跳转：旧的内嵌 Flash 立刻停掉，否则会残留一块黑矩形
@@ -545,6 +623,19 @@ class BrowserActivity : AppCompatActivity() {
                     // （应对脚本注册失败的老内核）
                     if (!injectStartSupported) injectDetection(it)
                     warnIfFrameShellCold(it)
+                    // 0.261259：**入口页兜底接管**。
+                    //
+                    // 蜘蛛/心动这类平台，登录后会给一个 `login_api.php?...&hash=...` 的入口页，
+                    // 页面里写着 `var swf=...` 和 `var flashVars=...`（含 hash_code/time/server_url），
+                    // 然后用 swfobject 把客户端塞进 DOM。
+                    //
+                    // 问题：这一步在部分 WebView 上不会自动发生（模拟器上要手动点空白才触发），
+                    // 于是「识别不到引擎」。
+                    //
+                    // 兜底：我们自己用**同一个 WebView 会话（Cookie 一致）**再取一次这张入口页，
+                    // 把页面里**原样的** swf 与 flashVars 交给播放器。
+                    // 这不是「伪造 flashVars」——就是页面自己那份，TCP 会话因此是真实有效的。
+                    tryNativeGameEntry(it.url ?: "")
                 }
             }
         }
@@ -558,6 +649,33 @@ class BrowserActivity : AppCompatActivity() {
             override fun onReceivedTitle(view: WebView?, title: String?) {
                 supportActionBar?.subtitle = title
             }
+
+            /**
+             * 0.261264：**自动关掉挡画面的网页弹窗**。
+             *
+             * 页游在探测不到 Flash 时会 `alert('您flash Player出现问题…')`。
+             * 我们的引擎已经从入口页接管并跑起来了，这个框纯属遮挡 ——
+             * 判定条件：
+             *   1. 引擎已经接管（embedView != null）：任何 alert 都直接确认；
+             *   2. 文案命中 Flash/插件/出现问题的关键词：即使是接管前也放行。
+             * 其余弹窗照旧交给系统，避免误吞站点必要的确认框。
+             */
+            override fun onJsAlert(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                result: android.webkit.JsResult?
+            ): Boolean {
+                val msg = message ?: ""
+                val autoOk = embedView != null ||
+                    Regex("(?i)(flash|插件|出现问题|无法正常使用)").containsMatchIn(msg)
+                if (autoOk) {
+                    logToFile("自动确认弹窗: ${'$'}{msg.take(40)}")
+                    result?.confirm()
+                    return true
+                }
+                return super.onJsAlert(view, url, message, result)
+            }
         }
     }
 
@@ -567,6 +685,200 @@ class BrowserActivity : AppCompatActivity() {
      * frameset 页面本身没有可见内容，检测失败时用户只看到一片黑，
      * 分不清是"没找到游戏"还是"引擎黑屏"——这两者排查方向完全相反。
      */
+    /**
+     * 0.261250：把 spoof 脚本写进 HTML 再交给 WebView（覆盖 iframe）。
+     *
+     * 只在 GET + http(s) + 可能是页面（主框架或 Accept 含 text/html）时介入；
+     * 响应不是 text/html、太大、或请求失败一律返回 null，交回 WebView 自己处理。
+     */
+    private fun interceptAndInject(request: WebResourceRequest?): WebResourceResponse? {
+        if (request == null) return null
+        // 0.261255：**真机兼容闸门**。
+        //
+        // 现代 WebView 支持 `addDocumentStartJavaScript`（覆盖所有框架），
+        // 那种情况下本来就不需要重写 HTML —— 直接放行，行为与 243 完全一致。
+        // 只有老 WebView（如模拟器 Android 9）才走重写这条路，因为它的退化注入
+        // 只覆盖顶层框架，iframe 里的 Flash 探测会失败。
+        //
+        // 这样：真机（新 WebView）零风险；模拟器/老设备才启用重写。
+        // 0.261257：闸门收紧到「只对游戏入口页重写」。
+        //
+        // 255 用 `documentStartSupported` 做总闸门，结果在模拟器上把重写关掉了，
+        // 而它的 document-start 其实**没有覆盖跨域 iframe**（s1520 的 login_api 仍然
+        // 报「flash Player 出现问题」）—— 说明这个标志不能当作「框架都覆盖了」的证明。
+        //
+        // 现在改成：**只有 URL 命中游戏入口模式的请求才重写**，其它一律放行。
+        // 这样真机上普通网页完全不受影响，只有页游入口那几张页面会走重写。
+        if (!request.method.equals("GET", ignoreCase = true)) return null
+        val uri = request.url ?: return null
+        // 0.261260：**默认彻底关闭 HTML 重写**。
+        //
+        // 258 的实测暴露了新问题：对 `entergame.php` 做重写时，我们的抓取会卡住
+        // （日志停在「开始加载 entergame.php」，再没有「页面加载完成」），
+        // 把整条入口链拖死。
+        //
+        // 既然 259 已经有「入口页兜底接管」（用同一个会话自己抓 login_api 并把
+        // 页面原样的 swf + flashVars 交给播放器），就不再需要往 HTML 里塞脚本了。
+        //
+        // 于是：重写默认关（一行开关，日后要排查老内核再打开），
+        // 真机与模拟器都走「正常页面 + 兜底接管」，行为一致、风险为零。
+        if (!htmlRewriteEnabled) return null
+        val entryLike = Regex("(?i)(login_api|entergame|game\\\\.php)").containsMatchIn(uri.toString())
+        if (!entryLike && documentStartSupported) return null
+        val scheme = uri.scheme ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        val html = injectedHtmlScript
+        if (html.isBlank()) return null
+        val accept = request.requestHeaders?.get("Accept") ?: ""
+        // 0.261254：iframe 的 Accept 头并不总是 text/html（WebView 有发 `*/*` 的情况），
+        // 光看 Accept 会漏掉游戏 iframe——蜘蛛的 `login_api.php` 就是这么被漏掉的。
+        // 所以补一条路径规则：无扩展名或以 .php/.html/.htm/.asp/.aspx/.jsp 结尾的也算页面。
+        val path = uri.path ?: ""
+        val looksLikePage = request.isForMainFrame ||
+            accept.contains("text/html", ignoreCase = true) ||
+            path.isEmpty() || path.endsWith("/") ||
+            Regex("(?i)\\.(php|html?|aspx?|jsp|do|action)$").containsMatchIn(path)
+        if (!looksLikePage) return null
+        val conn = try {
+            (URL(uri.toString()).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 12000
+                readTimeout = 15000
+                instanceFollowRedirects = true
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", webView.settings.userAgentString ?: "Mozilla/5.0")
+                setRequestProperty("Accept-Encoding", "identity")
+                CookieManager.getInstance().getCookie(uri.toString())?.let {
+                    setRequestProperty("Cookie", it)
+                }
+            }
+        } catch (e: Exception) {
+            return null
+        }
+        return try {
+            val code = conn.responseCode
+            if (code < 200 || code >= 300) { conn.disconnect(); return null }
+            val ctype = conn.contentType ?: ""
+            if (!ctype.contains("text/html", ignoreCase = true)) { conn.disconnect(); return null }
+            val raw = conn.inputStream.use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    total += n
+                    if (total > 3 * 1024 * 1024) { conn.disconnect(); return null }
+                }
+                out.toByteArray()
+            }
+            conn.disconnect()
+            // 编码：响应头 > meta charset > gbk（该平台就是 gbk）
+            var cs = Regex("charset=([\\w-]+)", RegexOption.IGNORE_CASE)
+                .find(ctype)?.groupValues?.get(1)
+            val head = String(raw, Charsets.ISO_8859_1).take(2048)
+            if (cs == null) {
+                cs = Regex("(?i)charset\\s*=\\s*[\"']?([\\w-]+)")
+                    .find(head)?.groupValues?.get(1)
+            }
+            val charset = try { Charset.forName(cs ?: "gbk") } catch (e: Exception) { Charsets.UTF_8 }
+            val text = String(raw, charset)
+            val tag = "<script>" + html + "</script>"
+            val idx = Regex("(?i)<head[^>]*>").find(text)?.range?.last
+            val patched = if (idx != null && idx > 0) {
+                text.substring(0, idx + 1) + tag + text.substring(idx + 1)
+            } else {
+                tag + text
+            }
+            val bytes = patched.toByteArray(charset)
+            WebResourceResponse("text/html", charset.name(), 200, "OK", HashMap<String, String>(), ByteArrayInputStream(bytes))
+        } catch (e: Exception) {
+            logToFile("HTML 注入失败: ${'$'}{uri} ${'$'}{e.message}")
+            null
+        }
+    }
+
+    /** 0.261262：定时检查有没有观测到入口页，有就接管。 */
+    private fun startEntryWatcher() {
+        val h = android.os.Handler(android.os.Looper.getMainLooper())
+        h.postDelayed(object : Runnable {
+            override fun run() {
+                runCatching {
+                    val u = pendingEntryUrl
+                    if (u != null && embedView == null) tryNativeGameEntry(u)
+                }
+                h.postDelayed(this, 3000)
+            }
+        }, 3000)
+    }
+
+    /** 0.261259：入口页兜底接管（详见 onPageFinished 里的说明）。 */
+    private fun tryNativeGameEntry(pageUrl: String) {
+        if (pageUrl.isBlank()) return
+        // 0.261261：只接管 login_api（entergame 是跳转壳，抓它必失败）。
+        if (!Regex("(?i)login_api").containsMatchIn(pageUrl)) return
+        if (embedView != null) return
+        // 0.261261：Referer 用平台入口页（member 域），login_api 的服务器会校验来源。
+        val referer = when {
+            pageUrl.contains("s1520.") -> "http://member.zhizhuyx.3fangyuan.com/game/game.php?game=sxd&server=s1520"
+            else -> pageUrl
+        }
+        val stamp = android.os.SystemClock.elapsedRealtime()
+        if (stamp - lastNativeEntryTry < 8000) return
+        lastNativeEntryTry = stamp
+        logToFile("入口页兜底：尝试接管 $pageUrl")
+        Thread {
+            try {
+                val html = fetchWithCookies(pageUrl, referer) ?: run {
+                    logToFile("入口页兜底：抓取失败")
+                    return@Thread
+                }
+                val swf = Regex("var\\s+swf\\s*=\\s*\"([^\"]+)\"").find(html)?.groupValues?.get(1)
+                val varsBlock = Regex("(?s)var\\s+flashVars\\s*=\\s*(.*?);").find(html)?.groupValues?.get(1)
+                if (swf == null || varsBlock == null) {
+                    logToFile("入口页兜底：页面里没有 swf/flashVars（可能被重定向）")
+                    return@Thread
+                }
+                val vars = Regex("\"([^\"]*)\"").findAll(varsBlock).joinToString("") { it.groupValues[1] }
+                logToFile("入口页兜底：swf=$swf vars=${'$'}{vars.length}B")
+                runOnUiThread {
+                    if (embedView == null) {
+                        openFlashContent(swf, pageUrl, 0, 0, webView.width, webView.height, vars, false)
+                    }
+                }
+            } catch (e: Exception) {
+                logToFile("入口页兜底异常: ${'$'}{e.message}")
+            }
+        }.start()
+    }
+
+    /** 用 WebView 的 Cookie 抓一张页面（与浏览器同会话）。 */
+    private fun fetchWithCookies(url: String, referer: String? = null): String? {
+        return try {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 12000
+                readTimeout = 15000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", uaCached)
+                setRequestProperty("Accept-Encoding", "identity")
+                if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
+                CookieManager.getInstance().getCookie(url)?.let { setRequestProperty("Cookie", it) }
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                logToFile("抓取失败 HTTP ${'$'}code: ${'$'}url")
+                conn.disconnect()
+                return null
+            }
+            val bytes = conn.inputStream.use { it.readBytes() }
+            conn.disconnect()
+            String(bytes, Charsets.UTF_8)
+        } catch (e: Exception) {
+            logToFile("抓取异常 ${'$'}{e.javaClass.simpleName}: ${'$'}{e.message}")
+            null
+        }
+    }
+
     private fun warnIfFrameShellCold(view: WebView) {
         val pageUrl = view.url ?: return
         view.postDelayed({
@@ -1055,8 +1367,27 @@ class BrowserActivity : AppCompatActivity() {
         flashVars: String,
         inFrame: Boolean = false
     ) {
+        // 0.261247：**协议对齐（http/https）**。
+        //
+        // 起因：蜘蛛游戏平台的「开始游戏」是 `start.swf`（300×110），
+        // 页面本身是 http，但我们拿到的是 https 版本，抓取直接失败：
+        //   `error sending request for url (https://zhizhuyx.3fangyuan.com/.../start.swf)`
+        // 该站 https 不通（证书/端口），而 http 完全正常。
+        //
+        // 规则：**SWF 与页面同域时，跟随页面的协议**。跨域的不动，避免把
+        // 别家只支持 https 的资源降级掉。
+        var effectiveSwf = swfUrl
+        if (pageUrl.startsWith("http://") && swfUrl.startsWith("https://")) {
+            val ph = runCatching { Uri.parse(pageUrl).host }.getOrNull()
+            val sh = runCatching { Uri.parse(swfUrl).host }.getOrNull()
+            if (ph != null && ph == sh) {
+                effectiveSwf = "http://" + swfUrl.removePrefix("https://")
+                logToFile("协议跟随页面(http): $effectiveSwf")
+            }
+        }
+
         if (!embedMode) {
-            openWithFlashEngine(swfUrl, pageUrl, w, h, flashVars)
+            openWithFlashEngine(effectiveSwf, pageUrl, w, h, flashVars)
             return
         }
         // 子框架上报的左上角是相对那个框架的，直接用会错位 → 从 (0,0) 起；
@@ -1067,12 +1398,12 @@ class BrowserActivity : AppCompatActivity() {
         // runEmbedded 内部第一步就 closeEmbedded()，那里会把 embedFromFrame 复位；
         // 先赋值会被它清掉，后续旋转就会误判成「网页原位嵌入」，
         // 拿子框架的相对坐标去改容器 —— 画面越转越小就是这么来的。
-        val ok = runEmbedded(swfUrl, pageUrl, fx, fy, w, h, flashVars, fill = inFrame)
+        val ok = runEmbedded(effectiveSwf, pageUrl, fx, fy, w, h, flashVars, fill = inFrame)
         embedFromFrame = inFrame && ok
         logToFile("内嵌来源: inFrame=$inFrame 铺满=$inFrame ok=$ok")
         if (!ok) {
             Log.w(TAG, "内嵌播放启动失败，回退到全屏")
-            openWithFlashEngine(swfUrl, pageUrl, w, h, flashVars)
+            openWithFlashEngine(effectiveSwf, pageUrl, w, h, flashVars)
         }
     }
 
@@ -1104,6 +1435,30 @@ class BrowserActivity : AppCompatActivity() {
         }
         if (promotePaused) promotePaused = false
 
+        // 0.261256：**游戏入口页不许提升（必须留在 iframe 里）**。
+        //
+        // 蜘蛛 1520 的链路是：game.php 里套 login_api.php，login_api 才是真正的游戏页
+        // （里面有 swfobject + 28444 字节 flashVars）。
+        // 我们之前把 login_api 提升成顶层，它一离开 iframe 就丢了承载环境，
+        // 页面自己回落到登录/首页（日志里表现为加载 s1520 根路径后直接跳到 sxd.xd.com），
+        // 于是「识别不到引擎」。
+        //
+        // 判定：URL 里出现 login_api / game.php / entergame 的一律不提升。
+        // 0.261258：撤销「入口页不提升」——254 的实测证明**提升是对的**：
+        // login_api 被提升成顶层后，页面照样创建了 <embed>（1280x719, flashVars 28444B），
+        // 我们只是接管它。真正让 255 出问题的不是提升，而是它同时关掉了 HTML 重写。
+        // 保留一行日志便于日后排查谁被提升了。
+        // 0.261262：入口页**不再提升**。
+        //
+        // 261 的日志显示：提升 login_api 到顶层后，页面直接跳到 sxd.xd.com（我们的
+        // 出错兜底把用户送去首页），入口彻底断掉。
+        // 现在改成「留在 iframe 里」，由 shouldInterceptRequest 观测到 login_api 后
+        // 交给 tryOpenPendingEntry 接管。
+        if (Regex("(?i)(login_api|game\\.php|entergame)").containsMatchIn(url)) {
+            logToFile("入口页保持内嵌: $url")
+            return
+        }
+        logToFile("提升候选: $url")
         val targetHost = runCatching { Uri.parse(url).host ?: "" }.getOrDefault("")
         if (targetHost in promoteBannedHosts) {
             logToFile("入口已回弹过，跳过提升: $url")
@@ -1122,7 +1477,14 @@ class BrowserActivity : AppCompatActivity() {
         promoteFromUrl = cur
         promoteTargetUrl = url
         promoteAtMs = now
-        webView.loadUrl(url)
+        // 0.261261：提升时**必须带 Referer**。
+        //
+        // 蜘蛛的 login_api.php 在顶层加载时，服务器会校验来源；不带 Referer 会返回空，
+        // 我们的 onReceivedError 再把用户送到首页（日志里表现为跳到 sxd.xd.com/14194），
+        // 于是「识别不到引擎」。
+        runCatching {
+            if (cur.isNotBlank()) webView.loadUrl(url, mapOf("Referer" to cur)) else webView.loadUrl(url)
+        }.onFailure { webView.loadUrl(url) }
     }
 
     /**

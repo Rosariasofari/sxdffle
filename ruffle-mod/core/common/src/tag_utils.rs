@@ -36,6 +36,26 @@ pub fn swf_load_stats() -> (usize, usize, usize) {
     )
 }
 
+/// 毫秒级时间戳（进程内，单调）。
+pub fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// 0.261265：最近一次 SWF 载入的时刻（进程内毫秒）。0 表示还没载入过。
+static LOAD_BURST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 0.261265：距最近一次 SWF 载入过了多少毫秒（用于「加载风暴期间让路」）。
+/// 返回 `u64::MAX` 表示从未载入过。
+pub fn ms_since_last_swf_load() -> u64 {
+    let t = LOAD_BURST_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if t == 0 {
+        u64::MAX
+    } else {
+    now_ms().saturating_sub(t)
+    }
+}
+
 impl<'gc> SwfMovie<'gc> {
     pub fn new(mc: &Mutation<'gc>, data: SwfMovieData) -> Self {
         if data.is_movie && data.data_len() > 0 {
@@ -43,6 +63,13 @@ impl<'gc> SwfMovie<'gc> {
             SWF_LOADED_COUNT.fetch_add(1, Relaxed);
             SWF_LOADED_COMPRESSED.fetch_add(data.compressed_len(), Relaxed);
             SWF_LOADED_RAW.fetch_add(data.data_len(), Relaxed);
+            // 0.261265：记下「最近一次 SWF 载入」的时刻（毫秒）。
+            //
+            // 用途：场景切换时游戏会**连续**拉几十个模块 SWF，期间我们的后台维护
+            // （GC 切片 / 纹理撤下 / 摘库 / 空闲整堆）会和它抢时间，把单帧推到 400~600ms，
+            // 游戏自己的切场景超时一到就退回主世界 —— 这正是「点宗门仙境弹加载条又弹回去」。
+            // 有了这个时间戳，维护逻辑可以在「加载风暴」期间主动让路。
+            LOAD_BURST_MS.store(now_ms(), Relaxed);
             tracing::info!(
                 "SXDffle SWF 载入: {} 压缩 {}KB → 解压 {}KB（窗口化）",
                 data.url(),

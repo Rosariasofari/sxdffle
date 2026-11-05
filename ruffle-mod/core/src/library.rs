@@ -994,6 +994,70 @@ impl<'gc> Library<'gc> {
         (n, bytes)
     }
 
+    /// SXDffle 0.261251：**域盘点**（总纲 ④-1，只观测不改行为）。
+    ///
+    /// 返回按「类定义数」降序的前 `top` 部：`(文件名, 类数, 角色数, 是否已释放)`。
+    /// 目的：摸清战报到底在多少个域里挂了多少类 —— 这是 ④-2 域销毁的验收线。
+    pub fn domain_stats(&self, top: usize) -> Vec<(String, usize, usize, bool)> {
+        let mut v: Vec<(String, usize, usize, bool)> = Vec::new();
+        for movie in self.movie_libraries.known_movies() {
+            let Some(lib) = self.movie_libraries.get(movie) else {
+                continue;
+            };
+            let classes = lib.avm2_domain.map(|d| d.class_count()).unwrap_or(0);
+            let name = movie
+                .url()
+                .rsplit('/')
+                .next()
+                .unwrap_or("?")
+                .to_string();
+            v.push((name, classes, lib.characters.len(), lib.is_released()));
+        }
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.truncate(top);
+        v
+    }
+
+    /// SXDffle 0.261252：**摘掉已死域**（总纲 ④-2，默认关闭）。
+    ///
+    /// Flash 的 `Loader.unloadAndStop` 会销毁该 Loader 的 ApplicationDomain；
+    /// Ruffle 上游只 `mark_unloaded()`。这条补上「销毁」：
+    /// 对「已 unload + 角色表已释放」的电影，把 `avm2_domain` 置 None。
+    /// 域一掉，它上面的类定义、静态变量就失去根，下一轮整堆 GC 能收走。
+    ///
+    /// **必须在有了「懒重建」之后才能打开**：否则游戏回头要那个类会拿到 null。
+    /// 返回值 `(摘掉的域数, 这些域原本挂的类定义总数)`。
+    pub fn destroy_dead_domains(&mut self, dry_run: bool) -> (usize, usize) {
+        let mut n = 0usize;
+        let mut classes = 0usize;
+        for movie in self.movie_libraries.known_movies() {
+            if !movie.is_unloaded() {
+                continue;
+            }
+            let Some(lib) = self.movie_libraries.get(movie) else {
+                continue;
+            };
+            if !lib.is_released() {
+                continue;
+            }
+            let Some(domain) = lib.avm2_domain else {
+                continue;
+            };
+            let c = domain.class_count();
+            if c == 0 {
+                continue;
+            }
+            classes += c;
+            n += 1;
+            if !dry_run
+                && let Some(lib) = self.movie_libraries.0.get_mut(&movie)
+            {
+                lib.avm2_domain = None;
+            }
+        }
+        (n, classes)
+    }
+
     /// SXDffle 0.261177：库内容盘点。
     ///
     /// 返回 `(库数, 角色数, 位图数, 位图压缩字节, 字体数, 声音数, 影片剪辑数, 图形数)`。

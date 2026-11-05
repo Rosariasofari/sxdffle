@@ -405,6 +405,15 @@
             if (el.tagName === 'A' && !looksLikeSwf(url, '')) continue;
 
             found.push(url);
+            // 0.261247：把每个候选（标签/URL/尺寸）打出来。
+            //
+            // 起因：蜘蛛游戏平台页上，我们的内嵌视图打开了 `bcastr3.swf`（横幅广告），
+            // 而真正的「开始游戏」是另一个 300×110 的小 Flash。
+            // 没有候选清单就只能猜，这条日志让「选错 SWF」这类问题一次定位。
+            try {
+                var bx = visibleBox(el);
+                dbg('候选 ' + el.tagName + ' ' + (bx ? (Math.round(bx.width) + 'x' + Math.round(bx.height)) : '?') + ' ' + url);
+            } catch (e) { /* ignore */ }
             if (el.tagName === 'EMBED' || el.tagName === 'OBJECT') {
                 attachOverlay(el, url);
             }

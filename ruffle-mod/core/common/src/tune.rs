@@ -84,6 +84,18 @@ pub static DEFS: &[TuneDef] = &[
         default: 20,
         desc: "多久没有任何 MovieClip 推进时间轴，就算「全场静止」。\n\n命中后摘库 idle 会切到最快那档（静止时的摘库 idle），用来在退回宗门/切场景时快速回收。\n\n调小：回宗门后更早开始回收，但战报里卡顿一下也可能被误判成静止。\n调大：更保守，回收要等更久。",
     },
+    // ------------------------------------------------------------------ 域销毁
+    TuneDef {
+        id: "gc.domain.destroy",
+        group: G_PERF,
+        label: "销毁已 unload 的域",
+        unit: "",
+        min: 0,
+        max: 1,
+        step: 1,
+        default: 0,
+        desc: "0.261252：总纲 ④-2。对「游戏已 unload 且角色表已释放」的电影，把它的\nApplicationDomain 从库里摘掉 —— 域里的类定义、静态变量随之失去根，\n下一轮整堆 GC 就能收走。\n\n这是 Flash `Loader.unloadAndStop` 的原生语义，Ruffle 上游一直只打标记不销毁。\n\n默认 0 = 关：在没有「懒重建」兜底之前，摘域后若游戏回头要那个类会拿到 null。\n先用 251 的「域盘点 TOP5」量清楚每个域挂了多少类，再决定是否打开。",
+    },
     TuneDef {
         id: "sweep.tier.4200",
         group: G_SWEEP,
@@ -769,6 +781,9 @@ pub const DIAG_BIG_N: &str = "diag.big.n";
 pub const BMP_MAX_SIDE: &str = "bmp.max.side";
 pub const WEAK_LISTENERS: &str = "weak.listeners";
 pub const SWEEP_ENABLE: &str = "sweep.enable";
+
+/// 0.261252：总纲 ④-2 —— 是否把「已 unload 且已释放」的电影的域摘掉。
+pub const GC_DOMAIN_DESTROY: &str = "gc.domain.destroy";
 pub const TEX_EVICT_MB: &str = "tex.evict.mb";
 pub const TEX_IDLE_SECS: &str = "tex.idle.secs";
 pub const IMG_404: &str = "loader.img404";

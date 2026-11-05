@@ -1054,7 +1054,8 @@ async fn run(app: AndroidApp) {
                                     cookie,
                                     future_spawner,
                                     None,
-                                    true,
+                                    // 0.261249：跟随入口协议（同 embed.rs 的理由）。
+                                    movie_url.scheme() == "https",
                                     Default::default(),
                                     ruffle_core::backend::navigator::SocketMode::Allow,
                                     Rc::new(PlayingContent::DirectFile(ContentDescriptor::new_remote(movie_url))),

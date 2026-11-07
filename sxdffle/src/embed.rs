@@ -2286,6 +2286,14 @@ fn render_thread(
                 frames.fetch_add(1, Ordering::Relaxed);
                 if first_render {
                     log::info!("SXDffle embed: 首帧已渲染");
+                    // 0.261356：机制自检一行打全，避免装到旧包还以为在测新机制。
+                    log::info!(
+                        "SXDffle embed: 机制自检 · 参数旋钮 {} 项 · 降采样 {} · 纹理预算 {}MB · GC slab {}KB · 回收节拍 1s",
+                        ruffle_common::tune::DEFS.len(),
+                        "已删除",
+                        384,
+                        ruffle_core::Player::gc_slab_bytes() / 1024
+                    );
                     crate::crash::set_stage(7);
                 }
                 first_render = false;
@@ -3427,6 +3435,31 @@ fn render_thread(
                             ));
                         }
                     }
+                    // 0.261356: per-size-bucket tag breakdown (who owns each bucket).
+                    {
+                        let mut lines: Vec<String> = Vec::new();
+                        for (b, label) in crate::ALLOC_BUCKET_LABELS.iter().enumerate().skip(4) {
+                            let tags = crate::bucket_tag_bytes(b);
+                            let total: usize = tags.iter().sum();
+                            if total < 32 * 1024 * 1024 {
+                                continue;
+                            }
+                            let mut idx: Vec<usize> = (0..tags.len()).collect();
+                            idx.sort_by_key(|i| std::cmp::Reverse(tags[*i]));
+                            let top: Vec<String> = idx
+                                .iter()
+                                .take(3)
+                                .filter(|i| tags[**i] >= 1024 * 1024)
+                                .map(|i| {
+                                    format!("{} {}MB", crate::TAG_LABELS[*i], tags[*i] / (1024 * 1024))
+                                })
+                                .collect();
+                            lines.push(format!("{} {}MB（{}）", label, total / (1024 * 1024), top.join(" / ")));
+                        }
+                        if !lines.is_empty() {
+                            log::info!("SXDffle embed: 大块归属(按档) {}", lines.join(" · "));
+                        }
+                    }
                     if !parts.is_empty() {
                         log::info!(
                             "SXDffle embed: 大块归属(≥64K) {}",
@@ -3679,11 +3712,16 @@ fn render_thread(
                                     ((d_work + d_other) / df / 100) as u64,
                                     O::Relaxed,
                                 );
+                                let (rb, rs) = ruffle_core::take_render_phases();
+                                let rend_build_ms = rb as f64 / 1000.0;
+                                let rend_submit_ms = rs as f64 / 1000.0;
                                 log::info!(
-                                    "SXDffle embed: 帧分解 每帧 {:.1}ms = tick {:.1} + render {:.1} + 其他 {:.1} + 睡眠 {:.1}（请求 {:.1}）· 轮数 {:.1}",
+                                    "SXDffle embed: 帧分解 每帧 {:.1}ms = tick {:.1} + render {:.1}（建命令 {:.1} / 提交 {:.1}）+ 其他 {:.1} + 睡眠 {:.1}（请求 {:.1}）· 轮数 {:.1}",
                                     per(d_work + d_sleep),
                                     per(d_tick),
                                     per(d_render),
+                                    rend_build_ms,
+                                    rend_submit_ms,
                                     per(d_other),
                                     per(d_sleep),
                                     per(d_timeout),

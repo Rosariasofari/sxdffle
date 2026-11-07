@@ -123,6 +123,7 @@ pub use timer::timer_tick_stats;
 
 /// 内测魔改版：对象布局尺寸（诊断用）。
 pub use player::object_layout_report;
+pub use player::take_render_phases;
 pub use ruffle_common::duration::FloatDuration;
 pub use ruffle_render::backend::ViewportDimensions;
 pub use swf;

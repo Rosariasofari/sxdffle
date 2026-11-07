@@ -183,6 +183,20 @@ fn big_unregister(ptr: usize) {
 }
 
 /// 返回 (每个阶段的存活大块字节, 大块总字节)。
+/// 0.261356: per-size-bucket tag bytes (answers "who owns the 16K-64K 556MB").
+pub fn bucket_tag_bytes(bucket: usize) -> [usize; TAG_COUNT] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = [0usize; TAG_COUNT];
+    if bucket >= ALLOC_BUCKETS {
+        return out;
+    }
+    let base = bucket * TAG_COUNT;
+    for i in 0..TAG_COUNT {
+        out[i] = BUCKET_TAG[base + i].load(Relaxed);
+    }
+    out
+}
+
 pub fn alloc_tag_stats() -> ([usize; TAG_COUNT], usize) {
     use std::sync::atomic::Ordering::Relaxed;
     let mut out = [0usize; TAG_COUNT];
@@ -597,15 +611,11 @@ unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
         }
         let p = unsafe { self.inner.alloc(layout) };
         if !p.is_null() {
-            // SXDffle 0.261170：超对齐的大块（GC slab 走的就是这条路，
-            // 1MB/256KB 对齐）没有块头，标签只能记在「当前阶段」上。
-            // 池子在 alloc 前后会打 slab 标记，所以这里是稳定的 `GC slab`。
-            if layout.align() > BIG_HEADER && layout.size() >= 1024 {
-                let t = ruffle_core::alloc_tag::current() as usize;
-                if t < TAG_COUNT {
-                    TAG_BYTES[t].fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed);
-                }
-            }
+            // 0.261356: aligned big blocks (GC slab) are NOT counted in TAG_BYTES.
+            // This path has no block header, so dealloc can only use the *current* tag,
+            // which differs from the allocation-time tag => counter only grows.
+            // Real-device log: 2649MB attributed vs 1742MB physical heap.
+            // Slab bytes are reported by gc_slab_bytes()/slab_occupancy() instead.
             note_alloc(p, layout.size());
         }
         p
@@ -655,17 +665,7 @@ unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
             unsafe { self.inner.dealloc(base, with) };
             return;
         }
-        // 对称扣账（见 alloc 里的说明）。
-        if layout.align() > BIG_HEADER && layout.size() >= 1024 {
-            let t = hdr_tag as usize;
-            if t < TAG_COUNT {
-                let _ = TAG_BYTES[t].fetch_update(
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                    |v| Some(v.saturating_sub(layout.size())),
-                );
-            }
-        }
+        // 0.261356: no symmetric TAG_BYTES debit here either (see alloc comment).
         unsafe { self.inner.dealloc(ptr, layout) }
     }
 

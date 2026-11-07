@@ -76,7 +76,7 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::rc::{Rc, Weak as RcWeak};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
 /// SXDffle 0.261188：**`tick` 里 `update` 的五段耗时**（累计微秒）。
 ///
@@ -407,6 +407,17 @@ enum RunState {
     Stepping,
 }
 
+/// 0.261356: render phase timing (build commands vs submit/present).
+static RENDER_BUILD_US: AtomicU64 = AtomicU64::new(0);
+static RENDER_SUBMIT_US: AtomicU64 = AtomicU64::new(0);
+
+/// Returns and resets `(build, submit)` microseconds.
+pub fn take_render_phases() -> (u64, u64) {
+    (
+        RENDER_BUILD_US.swap(0, AtomicOrdering::Relaxed),
+        RENDER_SUBMIT_US.swap(0, AtomicOrdering::Relaxed),
+    )
+}
 pub struct Player {
     /// The version of the player we're emulating.
     ///
@@ -2360,6 +2371,7 @@ impl Player {
 
     #[instrument(level = "debug", skip_all)]
     pub fn render(&mut self) {
+        let t_build0 = std::time::Instant::now();
         let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
 
         if invalidated {
@@ -2417,8 +2429,11 @@ impl Player {
         // 两者差多少，决定了 mask/visible 过滤掉了多少工作。
         LAST_COMMAND_COUNT.store(commands.commands.len(), AtomicOrdering::Relaxed);
 
+        RENDER_BUILD_US.store(t_build0.elapsed().as_micros() as u64, AtomicOrdering::Relaxed);
+        let t_submit0 = std::time::Instant::now();
         self.renderer
             .submit_frame(background_color, commands, cache_draws);
+        RENDER_SUBMIT_US.store(t_submit0.elapsed().as_micros() as u64, AtomicOrdering::Relaxed);
 
         self.needs_render = false;
     }

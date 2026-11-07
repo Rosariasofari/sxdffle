@@ -31,11 +31,11 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.sxd.sxdffle.air"
+        applicationId = "com.sxd.sxdffle.dev"
         minSdk = 26
         targetSdk = 35
-        versionCode = 261327
-        versionName = "0.261327-dev"
+        versionCode = 261354
+        versionName = "0.261354-dev"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

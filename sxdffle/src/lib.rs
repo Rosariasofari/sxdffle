@@ -775,22 +775,48 @@ impl PlayerId {
 }
 
 /// A `Player`-bound future that is currently running.
-pub struct PlayerRunnable(async_task::Runnable<PlayerId>);
+pub struct PlayerRunnable {
+    runnable: Option<async_task::Runnable<PlayerId>>,
+    spawn_thread: std::thread::ThreadId,
+}
+
+impl Drop for PlayerRunnable {
+    fn drop(&mut self) {
+        let Some(r) = self.runnable.take() else { return };
+        if std::thread::current().id() == self.spawn_thread {
+            drop(r);
+        } else {
+            std::mem::forget(r);
+            log::warn!("SXDffle: 跨线程丢弃引擎任务，已泄漏以避免 panic");
+        }
+    }
+}
 
 impl PlayerRunnable {
     /// 把裸 `Runnable` 包成 `PlayerRunnable`（供嵌入式宿主自定义调度器使用）。
     pub(crate) fn from_runnable(runnable: async_task::Runnable<PlayerId>) -> Self {
-        Self(runnable)
+        Self {
+            runnable: Some(runnable),
+            spawn_thread: std::thread::current().id(),
+        }
+    }
+
+    /// 任务归属的 player id。
+    pub(crate) fn metadata(&self) -> &PlayerId {
+        self.runnable
+            .as_ref()
+            .map(|r| r.metadata())
+            .expect("runnable 一定存在")
     }
 
     /// 在宿主线程上轮询这个 future。
-    ///
-    /// 全屏版直接访问 `.0.run()`（同模块），嵌入式宿主在另一个模块里，
-    /// 这里补一个方法避免把字段可见性放开。
-    pub(crate) fn run(self) {
-        self.0.run();
+    pub(crate) fn run(mut self) {
+        if let Some(r) = self.runnable.take() {
+            r.run();
+        }
     }
 }
+
 
 /// Represents a current Player and any associated state with that player,
 /// which may be lost when this Player is closed (dropped)
@@ -830,7 +856,7 @@ impl<E: std::error::Error + 'static> FutureSpawner<E> for AndroidExecutor {
 
         let event_loop = self.event_loop.clone();
         let scheduler = move |task| {
-            let event = RuffleEvent::TaskPoll(PlayerRunnable(task));
+            let event = RuffleEvent::TaskPoll(PlayerRunnable::from_runnable(task));
             event_loop.send(event)
         };
 
@@ -1268,8 +1294,8 @@ async fn run(app: AndroidApp) {
                 // otherwise it is stale, and should be cancelled (which
                 // happens implicitly on drop).
                 if let Some(player) = playerbox.as_ref() {
-                    if *task.0.metadata() == player.id {
-                        task.0.run();
+                    if *task.metadata() == player.id {
+                        task.run();
                     }
                 }
             }

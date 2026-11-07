@@ -498,7 +498,7 @@ fn ensure_mem_monitor() {
                         ruffle_core::sxd_watch::peek_preload()
                     {
                         // SXDffle 0.261162：慢帧阈值改成旋钮。
-                        let slow_ms = ruffle_common::tune::get(ruffle_common::tune::LOG_SLOW_MS)
+                        let slow_ms = 800u32
                             .clamp(50, 5000) as u64;
                         if tick % 2 == 0 && total_ms >= slow_ms {
                             let (_, _, objs) = ruffle_core::heap_byte_stats_global();
@@ -525,12 +525,9 @@ fn ensure_mem_monitor() {
                     }
 
                     // SXDffle 0.261162：采样间隔与触发变化量都改成旋钮（500ms/tick）。
-                    let mem_ticks = (ruffle_common::tune::get(
-                        ruffle_common::tune::LOG_MEM_SECS,
-                    )
-                    .clamp(1, 60) as u64)
-                        * 2;
-                    let mem_delta = ruffle_common::tune::get(ruffle_common::tune::LOG_MEM_DELTA)
+                    // 0.261322：固定 15 秒采样间隔（删旋钮）。
+                    let mem_ticks = 30u64;
+                    let mem_delta = 30u32
                         .clamp(1, 500) as u64;
                     if tick % mem_ticks == 0 && mb.abs_diff(last_mb) >= mem_delta {
                         // GC 堆字节是 atomic 累加，不需要 Player 锁 ——
@@ -548,11 +545,8 @@ fn ensure_mem_monitor() {
                     // 每 20 秒（40 个 500ms）打一次映射排行：战报期间也能看到"谁在涨"
                     tick += 1;
                     // SXDffle 0.261161：间隔从写死的 40 tick 改成旋钮（500ms/tick）。
-                    let repurge_ticks = (ruffle_common::tune::get(
-                        ruffle_common::tune::IO_REPURGE,
-                    )
-                    .clamp(5, 300) as u64)
-                        * 2;
+                    // 0.261322：固定 madvise 复检节奏（删 io.repurge 旋钮）。
+                    let repurge_ticks = 300u64;
                     if tick % repurge_ticks == 0 && mb > 800 {
                         // SXDffle 0.261153：落盘 raw 的页会在重放时被读回 RSS，
                         // 而 `persist_raw` 只在写入时丢过一次。0.261152 实测：
@@ -562,7 +556,7 @@ fn ensure_mem_monitor() {
                         // 每 20 秒再丢一次；代价只有缺页（651 次重放共 155ms）。
                         let (rn, _rb) = ruffle_common::swf_store::repurge_raw();
                         let (f_n, f_b) = ruffle_common::swf_store::raw_file_stats();
-                        let top_n = ruffle_common::tune::get(ruffle_common::tune::DIAG_TOP_N)
+                        let top_n = 8usize
                             .clamp(3, 20) as usize;
                         let top = mem_top_mappings(top_n);
                         let line: Vec<String> = top
@@ -2251,8 +2245,8 @@ fn render_thread(
             // 1 = **只在新逻辑帧渲染**：每个逻辑帧渲一次（主城 24fps、战报 ~17fps）。
             //     主城渲染侧 CPU 直接砍到约 40%。另加 100ms 心跳，防止
             //     「影片停了 / 只有鼠标事件」时永远等不到重绘。
-            let render_policy =
-                ruffle_common::tune::get(ruffle_common::tune::RENDER_POLICY).clamp(0, 1);
+            // 0.261323：渲染策略固定为「有新逻辑帧就渲染」（删 render.policy 旋钮）。
+            let render_policy = 1i32;
             let logic_frames_now = ruffle_core::run_frame_count();
             let new_logic_frame = logic_frames_now != last_logic_frames;
             let want_render = if render_policy == 1 {
@@ -2276,7 +2270,7 @@ fn render_thread(
                 RENDER_US_TOTAL.fetch_add(render_us, Ordering::Relaxed);
                 let render_ms = (render_us / 1000) as u128;
                 // SXDffle 0.261162：长帧阈值改成旋钮。
-                let long_ms = ruffle_common::tune::get(ruffle_common::tune::LOG_LONG_MS)
+                let long_ms = 120u32
                     .clamp(30, 1000) as u128;
                 if tick_ms + render_ms > long_ms {
                     let (gc_n, _) = p.gc_stats();
@@ -2705,7 +2699,7 @@ fn render_thread(
                 std::sync::Mutex::new((None, 0, 0));
             static PAUSE_LOGGED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
-            let mi_floor = ruffle_common::tune::get(ruffle_common::tune::MI_COLLECT_RSS).max(0) as u64;
+            let mi_floor = 2000u64; // 0.261323：删 mi.collect.rss 旋钮
             if mb >= mi_floor {
                 let (last, idle, last_mb) = MI_STATE
                     .lock()
@@ -2725,10 +2719,7 @@ fn render_thread(
                     Duration::ZERO
                 } else {
                     // 没在涨才退避，且最多 32 秒（128 秒太长，错过一次增长就是几 GB）
-                    Duration::from_secs(
-                        (ruffle_common::tune::get(ruffle_common::tune::MI_COOLDOWN).max(1) as u64)
-                            << idle.min(2),
-                    )
+                    Duration::from_secs(8u64 << idle.min(2)) // 0.261323：删 mi.cooldown 旋钮
                 };
                 // SXDffle 0.261165：空转 5 次就停，别再锁线程堆做无用功。
                 //
@@ -2775,7 +2766,7 @@ fn render_thread(
             // 三千行映射表 —— 单次 30~120ms。在 8fps（每帧 125ms）的情况下，
             // 5 秒一次等于每 40 帧就有一帧被诊断吃掉，**测量本身在拖慢被测量的东西**。
             // 内存曲线的时间分辨率降到 15 秒完全够用，帧率却能拿回来几个点。
-            let log_secs = ruffle_common::tune::get(ruffle_common::tune::LOG_INTERVAL).max(1) as u64;
+            let log_secs = 15u64;
             if last_rss_log.elapsed() >= Duration::from_secs(log_secs) {
                 last_rss_log = Instant::now();
 
@@ -2815,51 +2806,28 @@ fn render_thread(
                     //
                     // 实测 3423MB 落在「3500 以下」走了 180 秒那档，等于在最需要
                     // 回收的区间用了最保守的闸门 —— 20:41:52 之后一部都没摘。
-                    let idle = if quiet >= t::get(t::SWEEP_QUIET).max(1) as u64 {
-                        t::get(t::SWEEP_IDLE_QUIET).max(0) as u32
-                    } else if rss_now >= t::get(t::SWEEP_TIER_4200).max(0) as u64 {
-                        t::get(t::SWEEP_IDLE_4200).max(0) as u32
-                    } else if rss_now >= t::get(t::SWEEP_TIER_3500).max(0) as u64 {
-                        t::get(t::SWEEP_IDLE_3500).max(0) as u32
-                    } else if rss_now >= t::get(t::SWEEP_TIER_3000).max(0) as u64 {
-                        t::get(t::SWEEP_IDLE_3000).max(0) as u32
-                    } else {
-                        t::get(t::SWEEP_IDLE_BASE).max(0) as u32
-                    };
+                    // 0.261320：**统一回收判据**（删掉 RSS 四档 idle 阶梯）。
+                    //
+                    // 目标：判断可回收 → 5 秒内全部回收。所以判据只有一条：
+                    // 该电影超过 5 秒没被使用（且不在播放）即可回收。
+                    // 与 RSS 高低、场景、帧率全部无关。
+                    let idle: u32 = 5;
                     // SXDffle 0.261145：窗口解压上线后，「丢字节」变成可逆操作 ——
                     // 下次读 tag 会从压缩字节重放回来。所以内存一高就先把解压窗口丢掉，
                     // 不动库表（角色 / 纹理 / 时间轴都留着），比等 45 秒再摘库安全得多。
                     //
                     // 判据只看 `last_active`：正在播的部每帧都会推进时间轴，
                     // 不会被误伤；加载完但在后台待命的部 2~10 秒后就放掉。
-                    let (en, eb, idle_ev) = if rss_now >= t::get(t::EVICT_FLOOR).max(0) as u64 {
-                        // SXDffle 0.261151：实测「重放 0 次」，说明判据仍有安全余量，
-                        // 整体收紧一档。真机上如果 `重放` 开始涨，把这三个数各加 2 即可。
-                        let ev_idle = if rss_now >= t::get(t::EVICT_TIER_4000).max(0) as u64 {
-                            // SXDffle 0.261158：1 秒档原本是安全的 —— 那时
-                            // `is_loaded()` 还卡着 preload 没跑完的库，逐出碰不到它们。
-                            // 现在闸门放开了，1 秒会把「被 chunk_limit 暂停在帧边界」
-                            // 的 preload 也逐掉，下一帧重放 → 加载变慢。
-                            // preload 正在进行时退到 3 秒，让每帧的读字节自然保鲜。
-                            if ruffle_core::sxd_watch::preload_depth() > 0 {
-                                t::get(t::EVICT_IDLE_PRELOAD).max(0) as u32
-                            } else {
-                                t::get(t::EVICT_IDLE_4000).max(0) as u32
-                            }
-                        } else if rss_now >= t::get(t::EVICT_TIER_3600).max(0) as u64 {
-                            t::get(t::EVICT_IDLE_3600).max(0) as u32
-                        } else {
-                            t::get(t::EVICT_IDLE_LOW).max(0) as u32
-                        };
+                    // 0.261320：逐出同样只有一条判据（5 秒未使用），不再按 RSS 分档。
+                    let ev_idle: u32 = 5;
+                    let (en, eb, idle_ev) = {
                         let (n, b) = pl.evict_resident_data(ev_idle);
                         (n, b, ev_idle)
-                    } else {
-                        (0, 0, 0)
                     };
                     // SXDffle 0.261158：孤儿窗口 —— 库表项已经被 `sweep_idle_movies`
                     // 删掉、但 MovieClip 还挂在显示列表上的那批存储。
                     // 它们不在 `known_movies()` 里，上面的逐出路径永远够不着。
-                    if rss_now >= t::get(t::EVICT_ORPHAN_RSS).max(0) as u64 {
+                    if true {
                         let (on, ob) = ruffle_common::swf_store::evict_orphan_stores();
                         if ob > 0 {
                             log::info!(
@@ -2878,38 +2846,6 @@ fn render_thread(
                     //   ② 摘掉空闲 10 秒以上的库（会丢角色/纹理，游戏再要就重载）
                     //   ③ 全量 GC（mark/sweep 190 万对象，可能卡几百毫秒）
                     //   ④ mimalloc purge（把空闲页还给内核）
-                    if t::get(t::CLEANUP_NOW) != 0 {
-                        t::set(t::CLEANUP_NOW, 0);
-                        let r0 = rss_mb();
-                        let (w_n, w_b) = pl.evict_all_windows();
-                        let r1 = rss_mb();
-                        // 0.261200：**摘库这一步删掉了**。
-                        // 0.261198 的日志里连跑四次，每次都是「摘库 80 部 / 0MB」——
-                        // 字节早被逐出过，剩下的壳没有数据，纹理也不走这条路径。
-                        // 白干还带风险（游戏再要角色会重载），所以直接去掉，r2 保持等于 r1。
-                        let (s_n, s_b) = (0usize, 0usize);
-                        let r2 = rss_mb();
-                        let (g_n, g_b) = pl.force_full_gc();
-                        let r3 = rss_mb();
-                        unsafe {
-                            libmimalloc_sys::mi_collect(true);
-                        }
-                        let r4 = rss_mb();
-                        log::info!(
-                            "SXDffle embed: 手动清理 窗口 {} 部/{}MB → 摘库 {} 部/{}MB → GC {} 个/{}MB → purge · RSS {} → {} → {} → {} → {}MB",
-                            w_n,
-                            w_b / (1024 * 1024),
-                            s_n,
-                            s_b / (1024 * 1024),
-                            g_n,
-                            g_b / (1024 * 1024),
-                            r0,
-                            r1,
-                            r2,
-                            r3,
-                            r4
-                        );
-                    }
                     // 0.261200：**战后自动催一次完整 GC**。
                     //
                     // 证据（0.261199 那份日志，16:07）：从战报回主城后 RSS 停在 2,725MB
@@ -2921,114 +2857,48 @@ fn render_thread(
                     // 这里补上自动化：RSS 高 + 不在加载期 + 离上次 20 秒以上，
                     // 用**分次版**（每次约 1/4，卡顿 250ms 级而不是 1 秒）跑，最多 4 次 = 一轮。
                     // RSS 落回水位以下就把计数清零，下次高了再来。
+                    // 0.261324：**GC 唯一策略（分配量驱动）**。
+                    //
+                    //   每帧预算(ms) = 本帧新分配对象数 × 2µs，上限 6ms；
+                    //   信号来自 gc-arena 的**累计分配计数**（真实分配，不受「分配后立即释放」影响）。
+                    //
+                    // 删除项：RSS 水位、单帧工作 <25ms、最近 1.2s 无 SWF 载入、20 秒节奏、
+                    //        8 片退避、120万/180万 分档 —— 全部场景判据与阈值。
                     {
-                        use std::sync::atomic::{AtomicU64, Ordering as AO};
-                        static NEXT_AUTO_GC: AtomicU64 = AtomicU64::new(0);
-                        let floor = t::get(t::GC_FORCE_RSS).max(0) as u64;
-                        let work_x10 = LAST_WORK_MS_X10.load(AO::Relaxed);
-                        // 0.261201：**必须加「现在是轻场景」这一条**。
-                        //
-                        // 0.261200 只用 RSS 当判据，结果在仙界/战报**加载期**（帧 50~90ms、
-                        // RSS 从 1.9GB 自然涨到 2.9GB）连跑四次，四次都是
-                        // 「对象 1886142 → 1886142」（一个都没释放），
-                        // 等于把四段 250ms 的卡顿塞在最不该卡的时刻；
-                        // 而真正该跑的「战报结束回主城」那一刻，4 次额度已经用完，
-                        // RSS 又一直高于水位、计数永远不归零 —— 于是一次都没再跑。
-                        //
-                        // 现在改成：每帧工作 < 25ms（主城 59fps ≈ 16ms，战报 50~90ms 不会命中）
-                        // 才动手；并且**不用固定次数**，改用「这一轮回收不到 0.5% 就退避 5 分钟」，
-                        // 收得动就 20 秒后再来一轮，直到 RSS 掉到水位以下。
-                        if floor == 0 || rss_now < floor {
-                            NEXT_AUTO_GC.store(0, AO::Relaxed);
-                        } else if work_x10 > 0
-                            && work_x10 < 250
-                            && ruffle_core::sxd_watch::preload_depth() == 0
-                        {
-                            let now_s = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            if now_s >= NEXT_AUTO_GC.load(AO::Relaxed) {
-                                // 0.261206：**不再整堆 GC**。
-                                //
-                                // 原来这里调 force_full_gc_budgeted()，在 2511 万对象上实测卡了
-                                // 10.8 秒 —— 「分次」只是把一次大停顿拆成四次，尺度还是跟着堆走。
-                                // 现在改成和其它维护工作一样的**时间预算切片**：
-                                // 每帧最多 3ms，Sched 按实测单价反算对象数，
-                                // 一直切到 RSS 落到水位以下为止。
-                                // 0.261265：**加载风暴期让路**。
-                                //
-                                // 场景切换时游戏会连拉几十个模块 SWF（实测一次切场景 40+ 个），
-                                // 这段时间再做 GC 切片/纹理撤下，会把单帧推到 400~600ms；
-                                // 游戏自己的切场景超时一到就退回主世界（「点宗门仙境又弹回去」）。
-                                // 所以：最近 1.2 秒内有 SWF 载入 → 本帧完全不做 GC 切片。
-                                let bursting = ruffle_common::tag_utils::ms_since_last_swf_load() < 1200;
-                                if bursting {
-                                    continue;
-                                }
-                                let slice = sched.gc_slice_objects(3_000);
-                                let t_gc = std::time::Instant::now();
-                                let (b, a) = pl.pump_gc(slice);
-                                let gc_us = t_gc.elapsed().as_micros().max(1) as u64;
-                                sched.report_gc(slice as usize, gc_us);
-                                let freed = b.saturating_sub(a);
-                                // 0.261208：**不能「一片没收到就退避 5 分钟」**。
-                                //
-                                // 0.261207 的日志：战报结束回主城，RSS 3599MB，自动 GC 跑了一片
-                                // `对象 3082291 → 3082291（-0）`，判定「没释放」，退避 5 分钟——
-                                // 可实际上它只是碰巧切到了「这一片里没有垃圾」的区域。
-                                // 切片本来就是抽查，单片零回收是正常的。
-                                //
-                                // 改成连续 8 片都没收到东西才退避（8 × 3ms = 24ms 的尝试量），
-                                // 收到东西就清零继续切。
-                                static AUTO_GC_DRY: std::sync::atomic::AtomicU32 =
-                                    std::sync::atomic::AtomicU32::new(0);
-                                let dry = if freed == 0 {
-                                    AUTO_GC_DRY.fetch_add(1, AO::Relaxed) + 1
-                                } else {
-                                    AUTO_GC_DRY.store(0, AO::Relaxed);
-                                    0
-                                };
-                                NEXT_AUTO_GC.store(
-                                    now_s + if dry >= 8 { 300 } else { 20 },
-                                    AO::Relaxed,
-                                );
+                        use std::sync::atomic::{AtomicUsize, Ordering as AO};
+                        static LAST_ALLOC: AtomicUsize = AtomicUsize::new(0);
+                        let alloc_now = pl.gc_allocated();
+                        let prev = LAST_ALLOC.swap(alloc_now, AO::Relaxed);
+                        let newly = alloc_now.saturating_sub(prev);
+                        let budget_ns = ((newly as f64) * 2_000.0) as u64;
+                        let budget_ns = budget_ns.min(6_000_000).max(if pl.gc_phase() != 0 {
+                            1_000_000
+                        } else {
+                            0
+                        });
+                        if budget_ns >= 200_000 {
+                            let slice = sched.gc_slice_objects(budget_ns);
+                            let t_gc = std::time::Instant::now();
+                            let (b, a) = pl.pump_gc(slice);
+                            let gc_us = t_gc.elapsed().as_micros().max(1) as u64;
+                            sched.report_gc(slice as usize, gc_us);
+                            let freed = b.saturating_sub(a);
+                            if freed > 0 {
                                 log::info!(
-                                    "SXDffle embed: 自动 GC 切片（RSS {}MB ≥ {}MB · 帧工作 {:.1}ms）对象 {} → {}（-{}）{}",
-                                    rss_now,
-                                    floor,
-                                    work_x10 as f64 / 10.0,
+                                    "SXDffle embed: GC 切片（本帧新分配 {} · 预算 {:.2}ms · 实耗 {}µs）对象 {} → {}（-{}）",
+                                    newly,
+                                    budget_ns as f64 / 1_000_000.0,
+                                    gc_us,
                                     b,
                                     a,
-                                    freed,
-                                    if dry >= 8 { " · 连续 8 片没释放，退避 5 分钟" } else { "" }
-                                );
-                            }
-                        } else {
-                            // 0.261202：**把「门为什么没开」也打出来**（每 60 秒最多一条）。
-                            // 这一轮就是亏在没有这个：RSS 一直 2.7GB、门却永远不满足，
-                            // 而日志里只有沉默 —— 一个单位错误因此藏了整整一趟。
-                            static LAST_WHY: AtomicU64 = AtomicU64::new(0);
-                            let now_s = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            if now_s.saturating_sub(LAST_WHY.load(AO::Relaxed)) >= 60 {
-                                LAST_WHY.store(now_s, AO::Relaxed);
-                                log::info!(
-                                    "SXDffle embed: 自动 GC 未触发 · RSS {}MB（水位 {}MB）· 帧工作 {:.1}ms（要求 <25ms）· 预载深度 {} · 对象 {:.1} 万（上限 600 万）",
-                                    rss_now,
-                                    floor,
-                                    work_x10 as f64 / 10.0,
-                                    ruffle_core::sxd_watch::preload_depth(),
-                                    pl.gc_stats().0 as f64 / 10000.0
+                                    freed
                                 );
                             }
                         }
                     }
                     if eb > 0 {
                         let big = eb as i64
-                            >= (t::get(t::EVICT_BIG_MB).max(1) as i64) * 1024 * 1024;
+                            >= 64 * 1024 * 1024;
                         // 0.261208：原来这里是 pl.force_full_gc() —— **整堆 mark/sweep**。
                         // 逐出 328MB 解压窗口的那一轮正好撞上战报重场景，实测单帧 7985ms。
                         // 现在只出一片预算内的量，剩下的交给每帧的切片继续消化。
@@ -3076,8 +2946,8 @@ fn render_thread(
                     static EVICT_STALL: std::sync::atomic::AtomicU32 =
                         std::sync::atomic::AtomicU32::new(0);
                     let mut did_fallback = false;
-                    let stall_target = t::get(t::EVICT_STALL).max(1) as u32;
-                    if eb == 0 && rss_now >= t::get(t::EVICT_FALLBACK_RSS).max(0) as u64 {
+                    let stall_target = 3u32;
+                    if eb == 0 {
                         let stalled = EVICT_STALL.fetch_add(1, Ordering::Relaxed) + 1;
                         if stalled >= stall_target {
                             EVICT_STALL.store(0, Ordering::Relaxed);
@@ -3142,7 +3012,7 @@ fn render_thread(
                     // 就是这一步：清空角色表之后，游戏再想从那个库 new 一个界面，
                     // `getDefinition` 返回 null —— 不报错、不崩溃、界面就是不出现。
                     // 先关掉换回功能，确认之后再设计安全的摘库（只摘 unload 过的 + 记 URL）。
-                    let sweep_on = t::get(t::SWEEP_ENABLE) != 0;
+                    let sweep_on = true;
                     {
                         static NOTED: std::sync::atomic::AtomicBool =
                             std::sync::atomic::AtomicBool::new(false);
@@ -3656,7 +3526,7 @@ fn render_thread(
                         // 让我们在**不冒任何风险**的前提下看到收益上限；
                         // 打开时才真的把 avm2_domain 置 None。
                         {
-                            let on = ruffle_common::tune::get(ruffle_common::tune::GC_DOMAIN_DESTROY) != 0;
+                            let on = false; // 0.261321：域销毁判据删除（实测收益近零）
                             let (dn, dc) = p.destroy_dead_domains(!on);
                             if dn > 0 {
                                 log::info!(
@@ -4278,7 +4148,7 @@ fn render_thread(
                 }
                 // 大块分配来源：64K 以上的 1900 次分配合计 688MB，
                 // 尺寸重复度能直接指认「同一类结构被反复分配」。
-                let big_n = ruffle_common::tune::get(ruffle_common::tune::DIAG_BIG_N)
+                let big_n = 14usize
                     .clamp(3, 40) as usize;
                 let big = crate::big_alloc_top(big_n);
                 if !big.is_empty() {
@@ -4376,8 +4246,12 @@ fn render_thread(
                         );
                     }
                 }
+                let (cpu_free_b, cpu_free_n) = ruffle_core::Player::cpu_pixels_freed();
+                let orphan_skip = ruffle_core::Player::orphan_skipped();
+                if orphan_skip > 0 { log::info!("SXDffle embed: 孤儿跳过 {} 次（本区间）", orphan_skip); }
                 let (rb_b, rb_n) = ruffle_core::Player::rebuildable_bitmaps();
                 let (b_inst, b_calls, _, _) = ruffle_core::Player::rebuildable_bitmap_diag();
+                if cpu_free_n > 0 { log::info!("SXDffle embed: CPU 像素释放 {} 张 / {}MB（保留 GPU 纹理）", cpu_free_n, cpu_free_b / (1024 * 1024)); }
                 log::info!(
                     "SXDffle embed: 可重建位图 {} 个 / {}MB · 静态图实例化 {} 次 · set_source 调用 {} 次 · 脚本位图撤纹理 {} 次",
                     rb_n,
@@ -4415,7 +4289,7 @@ fn render_thread(
                 // 每 4 次采样（约 20 秒）打一次分配分布，避免刷屏。
                 static MI_TICK: std::sync::atomic::AtomicUsize =
                     std::sync::atomic::AtomicUsize::new(0);
-                let mi_every = ruffle_common::tune::get(ruffle_common::tune::DIAG_MI_EVERY)
+                let mi_every = 4u32
                     .clamp(1, 40) as usize;
                 if MI_TICK.fetch_add(1, Ordering::Relaxed) % mi_every == 0 {
                     log_mi_stats();
@@ -4455,8 +4329,11 @@ fn render_thread(
                 // 现在改成可撤：撤下来后 `compressed` 还在，下次渲染重新解码上传。
                 {
                     let (cur_tex, _) = ruffle_render_wgpu::texture_gpu_stats();
-                    let floor = t::get(t::TEX_EVICT_MB).max(0) as usize * 1024 * 1024;
-                    let tidle = t::get(t::TEX_IDLE_SECS).max(5) as u32;
+                    // 0.261325：**纹理按字节上限做 LRU**（Flash 的做法：显存有固定预算，超了撤最冷的）。
+                    // 与场景无关，不分常态/压力位：超过 384MB 就撤 idle ≥5s 的纹理。
+                    const TEXTURE_BUDGET_MB: usize = 384;
+                    let floor = TEXTURE_BUDGET_MB * 1024 * 1024;
+                    let tidle = 5u32; // 5 秒未使用即可撤（与「5 秒内回收」一致）
                     // 只在「有新帧」时才扫：渲染暂停时所有纹理都会被判成冷的，
                     // 一扫就会把整屏纹理全撤掉，恢复时要重新上传一大堆。
                     static LAST_SWEEP_FRAME: std::sync::atomic::AtomicU64 =

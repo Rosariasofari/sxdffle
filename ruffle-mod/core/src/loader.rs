@@ -923,10 +923,9 @@ impl<'gc> MovieLoader<'gc> {
         // （比如 none.png 之类），过早替换会改变它的分支。只有反复重试的
         // 才算「卡死」，那时替换是唯一出路。
         if let Error::HttpNotOk(_, 404, redirected, _) = response.error {
-            let enabled = ruffle_common::tune::get(ruffle_common::tune::IMG_404) != 0;
+            let enabled = true;
             if enabled && is_image_url(&response.url) {
-                let tries = ruffle_common::tune::get(ruffle_common::tune::IMG_404_TRIES)
-                    .clamp(1, 100) as u32;
+                let tries = 3u32;
                 let n = note_image_404(&response.url);
                 if n >= tries {
                     tracing::warn!(
@@ -2251,12 +2250,8 @@ impl<'gc> MovieLoader<'gc> {
                         handle,
                         uc,
                         &mut ExecutionLimit::with_max_ops_and_time(
-                            ruffle_common::tune::get(ruffle_common::tune::PRELOAD_OPS)
-                                .clamp(500, 500_000) as usize,
-                            Duration::from_millis(
-                                ruffle_common::tune::get(ruffle_common::tune::PRELOAD_MS)
-                                    .clamp(1, 100) as u64,
-                            ),
+                            10_000usize,
+                            Duration::from_millis(1),
                         ),
                         status,
                         redirected,

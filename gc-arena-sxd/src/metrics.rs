@@ -226,6 +226,16 @@ impl Metrics {
         self.0.total_gcs.get()
     }
 
+    /// 0.261324：**累计分配数**（单调递增）——GC 节奏的唯一输入信号。
+    ///
+    /// `total_gc_count` 是「当前存活数」，分配后立刻被释放的对象不会让它变化；
+    /// 实测游戏每 15 秒新建约 450 万个对象、绝大多数当帧就释放，
+    /// 用存活数当信号会得到「分配 0」的假象（319 就是这么失效的）。
+    #[inline]
+    pub fn allocated_gcs(&self) -> usize {
+        self.0.allocated_gcs.get() as usize
+    }
+
     /// Adjust the allocation debt artificially.
     #[inline]
     pub fn adjust_debt(&self, amt: f64) {

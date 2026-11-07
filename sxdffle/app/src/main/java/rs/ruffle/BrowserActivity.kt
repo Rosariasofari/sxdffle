@@ -145,7 +145,14 @@ class BrowserActivity : AppCompatActivity() {
      * 内嵌模式下 Flash 画面是覆盖在 WebView 上的原生 SurfaceView，
      * 位置跟随页面中 Flash 元素，浏览器 UI 与登录态完全保留。
      */
-    private var embedMode = true
+    // fork: 引擎是全屏真 Flash，WebView 内嵌模式不再使用
+    private var embedMode = false
+
+    /** 真 Flash 引擎已合进本 APK；这是 AIR AppEntry 的完整类名 */
+    private val SXD_AIR_ENTRY = "air.com.superalloy.metalwartale3.mobiletest.AppEntry"
+    private val SXD_AIR_PORT = 38217
+    private var handoffServer: java.net.ServerSocket? = null
+    private var handoffBody: ByteArray? = null
 
     /** 当前内嵌播放视图；null 表示没有正在内嵌的 Flash */
     private var embedView: EmbedFlashView? = null
@@ -3517,6 +3524,31 @@ class BrowserActivity : AppCompatActivity() {
      * 指明游戏 TCP 服务器为 `9x050.sxdweb.xd.com:8200`，
      * `hash_code` 则是进入游戏的凭证 —— 缺一项游戏都起不来。
      */
+    /** 回退到原项目自带的 Ruffle 引擎 */
+    private fun openWithRuffle(swfUrl: String, pageUrl: String, w: Int, h: Int, flashVars: String) {
+        val referer = if (pageUrl.isNotBlank()) pageUrl else swfUrl
+        val cookie = try {
+            CookieManager.getInstance().getCookie(referer) ?: ""
+        } catch (e: Exception) {
+            ""
+        }
+        try {
+            val intent = Intent(this, PlayerActivity::class.java).apply {
+                data = Uri.parse(swfUrl)
+                putExtra(PlayerActivity.EXTRA_REFERER, referer)
+                putExtra(PlayerActivity.EXTRA_COOKIE, cookie)
+                putExtra(PlayerActivity.EXTRA_FLASH_VARS, flashVars)
+                if (w > 0 && h > 0) {
+                    putExtra(PlayerActivity.EXTRA_WIDTH, w)
+                    putExtra(PlayerActivity.EXTRA_HEIGHT, h)
+                }
+            }
+            startActivity(intent)
+        } catch (e: Throwable) {
+            logToFile("回退 Ruffle 失败: " + e)
+        }
+    }
+
     private fun openWithFlashEngine(
         swfUrl: String,
         pageUrl: String,
@@ -3545,17 +3577,89 @@ class BrowserActivity : AppCompatActivity() {
         logToFile("  referer=$referer")
         logToFile("  cookie=${cookie.length} 字节, flashVars=${flashVars.length} 字节")
 
-        val intent = Intent(this, PlayerActivity::class.java).apply {
-            data = Uri.parse(swfUrl)
-            putExtra(PlayerActivity.EXTRA_REFERER, referer)
-            putExtra(PlayerActivity.EXTRA_COOKIE, cookie)
-            putExtra(PlayerActivity.EXTRA_FLASH_VARS, flashVars)
-            if (w > 0 && h > 0) {
-                putExtra(PlayerActivity.EXTRA_WIDTH, w)
-                putExtra(PlayerActivity.EXTRA_HEIGHT, h)
+        // ==== SXDffle-AIR fork: 引擎换成「真 Flash」(AIR 50 / AVM2, arm64) ====
+        var handedOff = false
+        try {
+            val payload = StringBuilder()
+            payload.append("SWF=").append(swfUrl).append('\n')
+            payload.append("REFERER=").append(referer).append('\n')
+            payload.append("COOKIE=").append(cookie).append('\n')
+            payload.append("FLASHVARS=").append(flashVars).append('\n')
+            handoffBody = payload.toString().toByteArray(Charsets.UTF_8)
+
+            val hs = handoffServer
+            if (hs == null || hs.isClosed) {
+                var s: java.net.ServerSocket? = null
+                var usedPort = 0
+                for (p in SXD_AIR_PORT until (SXD_AIR_PORT + 12)) {
+                    try {
+                        val ss = java.net.ServerSocket()
+                        ss.reuseAddress = true
+                        ss.bind(java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), p), 8)
+                        s = ss
+                        usedPort = p
+                        break
+                    } catch (t0: Throwable) {
+                    }
+                }
+                if (s == null) throw IllegalStateException("38217-38228 全部被占用")
+                handoffServer = s
+                val srv = s
+                logToFile("AIR 交接服务已起: 127.0.0.1:" + usedPort + " (单例)")
+                Thread {
+                    try {
+                        srv.soTimeout = 0
+                        while (!srv.isClosed) {
+                            val c = srv.accept()
+                            Thread {
+                                try {
+                                    c.soTimeout = 5000
+                                    val ins = c.getInputStream()
+                                    val head = StringBuilder()
+                                    var prev = -1
+                                    while (true) {
+                                        val b = ins.read()
+                                        if (b < 0) break
+                                        head.append(b.toChar())
+                                        if (prev == 13 && b == 10 && head.contains("\r\n\r\n")) break
+                                        prev = b
+                                        if (head.length > 8192) break
+                                    }
+                                    val data = handoffBody ?: ByteArray(0)
+                                    val os = c.getOutputStream()
+                                    os.write(("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " + data.size + "\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                                    os.write(data)
+                                    os.flush()
+                                    logToFile("AIR 引擎已取走交接数据 (" + data.size + " 字节)")
+                                } catch (e: Throwable) {
+                                    logToFile("交接应答失败: " + e)
+                                } finally {
+                                    try { c.close() } catch (e: Throwable) {}
+                                }
+                            }.start()
+                        }
+                    } catch (e: Throwable) {
+                        logToFile("交接服务结束: " + e)
+                    }
+                }.start()
+            } else {
+                logToFile("AIR 交接载荷已更新（服务复用）")
             }
+
+            val airIntent = Intent()
+            // 同一个 APK 内的 AIR Activity（已合并，不再需要单独安装）
+            airIntent.setClassName(packageName, SXD_AIR_ENTRY)
+            airIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(airIntent)
+            handedOff = true
+            logToFile("已拉起真 Flash 引擎 SXDffle-AIR")
+        } catch (e: Throwable) {
+            logToFile("拉起 AIR 引擎失败，回退 Ruffle: " + e)
         }
-        startActivity(intent)
+
+        if (!handedOff) {
+            openWithRuffle(swfUrl, pageUrl, w, h, flashVars)
+        }
     }
 
     private fun shorten(s: String) = if (s.length > 60) s.take(57) + "..." else s

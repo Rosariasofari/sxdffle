@@ -49,6 +49,69 @@ pub struct OrphanManager<'gc> {
     orphans: Vec<DisplayObjectWeak<'gc>>,
 }
 
+/// 0.261326：**这棵子树本帧是否有事可做**（判定结果缓存 30ms）。
+///
+/// 只看两件事：有 MovieClip 在播放、或有排队 tag。
+/// 其余（静止 clip、无 tag）在 `enter_frame` 里什么都不做。
+/// 保守：碰到非 MovieClip（Loader/Button/Text）一律认为有事可做。
+fn subtree_needs_advance<'gc>(root: crate::display_object::DisplayObject<'gc>) -> bool {
+    let mut stack = vec![root];
+    let mut guard = 0usize;
+    while let Some(dobj) = stack.pop() {
+        guard += 1;
+        if guard > 20_000 {
+            return true;
+        }
+        let Some(mc) = dobj.as_movie_clip() else {
+            return true;
+        };
+        if mc.playing() || mc.has_queued_tags() {
+            return true;
+        }
+        for child in mc.iter_render_list() {
+            stack.push(child);
+        }
+    }
+    false
+}
+
+/// 0.261327：被跳过的孤儿次数（累计）。
+static ORPHAN_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 读取并清零。
+pub fn take_orphan_skipped() -> usize {
+    ORPHAN_SKIPPED.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+static NEEDS_CACHE: std::sync::Mutex<Option<std::collections::HashMap<usize, (u64, bool)>>> =
+    std::sync::Mutex::new(None);
+
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+fn needs_advance_cached<'gc>(dobj: crate::display_object::DisplayObject<'gc>) -> bool {
+    let key = dobj.as_ptr() as usize;
+    let now = now_ms();
+    if let Ok(mut g) = NEEDS_CACHE.lock() {
+        let map = g.get_or_insert_with(std::collections::HashMap::new);
+        if let Some((t0, v)) = map.get(&key) {
+            if now.saturating_sub(*t0) < 30 {
+                return *v;
+            }
+        }
+        let v = subtree_needs_advance(dobj);
+        map.insert(key, (now, v));
+        if map.len() > 80_000 {
+            map.clear();
+            map.insert(key, (now, v));
+        }
+        v
+    } else {
+        subtree_needs_advance(dobj)
+    }
+}
 impl<'gc> OrphanManager<'gc> {
     /// 当前孤儿数（每帧都要全量遍历，数量直接决定帧成本）。
     pub fn len(&self) -> usize {
@@ -80,7 +143,8 @@ impl<'gc> OrphanManager<'gc> {
         self.orphans.push(dobj.downgrade());
     }
 
-    pub fn each_orphan_obj(
+
+pub fn each_orphan_obj(
         context: &mut UpdateContext<'gc>,
         mut f: impl FnMut(DisplayObject<'gc>, &mut UpdateContext<'gc>),
     ) {
@@ -127,6 +191,11 @@ impl<'gc> OrphanManager<'gc> {
                 continue;
             }
             if !seen.insert(dobj.as_ptr()) {
+                continue;
+            }
+            // 0.261326：整棵静态子树跳过（判定结果缓存 30ms，避免每帧 DFS 把收益吃掉）。
+            if !needs_advance_cached(dobj) {
+                ORPHAN_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 continue;
             }
             f(dobj, context);

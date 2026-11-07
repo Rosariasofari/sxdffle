@@ -833,6 +833,14 @@ impl<'gc> MovieClip<'gc> {
         Ok(())
     }
 
+    /// 0.261326：**是否有排队待执行的 tag**。
+    ///
+    /// 孤儿跳过必须问这个问题：`PlaceObject`/`RemoveObject` 是排队到下一次
+    /// `enter_frame` 才执行的，跳过会破坏 `removeChild` 语义。
+    pub fn has_queued_tags(self) -> bool {
+        !self.0.queued_tags.borrow().is_empty()
+    }
+
     pub fn playing(self) -> bool {
         self.0.playing()
     }
@@ -2589,8 +2597,8 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
         //   - `if is_playing` 不成立，不跑 run_frame_internal
         //   - 只剩排队 tag 的处理，而空叶子没有可放置的目标
         // 所以直接返回，语义上等价。**默认关，出问题改回 0 即可。**
-        if ruffle_common::tune::get(ruffle_common::tune::PERF_ORPHAN_LEAF) != 0
-            && self.parent().is_none()
+        // 0.261323：旋钮删除，行为固定为「跳空叶子」。
+        if self.parent().is_none()
             && !self.playing()
             && self.iter_render_list().next().is_none()
         {

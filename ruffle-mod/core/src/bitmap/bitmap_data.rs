@@ -691,6 +691,9 @@ static REBUILDABLE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static BITMAP_INSTANCED: AtomicUsize = AtomicUsize::new(0);
 /// 0.261211：脚本位图被撤下 GPU 副本的次数（用来验证「按引用释放」是否真的发生）。
 static GPU_COPY_RELEASED: AtomicUsize = AtomicUsize::new(0);
+/// 0.261324：CPU 像素释放（张数 / 字节）。
+static CPU_PIXELS_RELEASED: AtomicUsize = AtomicUsize::new(0);
+static CPU_PIXELS_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// 脚本位图撤下 GPU 副本的累计次数。
 pub fn gpu_copy_released() -> usize {
@@ -715,6 +718,14 @@ pub fn rebuildable_diag() -> (usize, usize, usize, usize) {
 }
 
 /// 返回 (可重建位图的像素字节, 个数)。
+/// 0.261324：CPU 像素释放统计 `(字节, 张数)`。
+pub fn cpu_pixels_stats() -> (usize, usize) {
+    (
+        CPU_PIXELS_BYTES.load(Ordering::Relaxed),
+        CPU_PIXELS_RELEASED.load(Ordering::Relaxed),
+    )
+}
+
 pub fn rebuildable_stats() -> (usize, usize) {
     (
         REBUILDABLE_BYTES.load(Ordering::Relaxed),
@@ -1069,7 +1080,17 @@ mod wrapper {
                 if since == 0 {
                     data.unref_since.set(now);
                 } else if now.saturating_sub(since) >= 10 {
-                    data.release_gpu_copy();
+                    // 0.261324：优先丢 CPU 像素（Flash 做法），GPU 纹理留着。
+                    // 只有「脚本没持有过 BitmapData」且「有 SWF 蓝本可重建」时才这样做：
+                    // 否则仍退回原来的「丢 GPU 副本」路径。
+                    let freed = if data.object2().is_none() && data.pixels_len() > 0 {
+                        data.release_cpu_pixels()
+                    } else {
+                        0
+                    };
+                    if freed == 0 {
+                        data.release_gpu_copy();
+                    }
                     data.unref_since.set(now);
                 }
             }
@@ -1156,6 +1177,33 @@ impl std::fmt::Debug for BitmapRawData<'_> {
 }
 
 impl<'gc> BitmapRawData<'gc> {
+    /// 0.261324：**释放 CPU 像素，保留 GPU 纹理**（Flash 的做法）。
+    ///
+    /// 静态 SWF 图像解码后有两份：`pixels`（CPU）与纹理（GPU）。渲染只用纹理，
+    /// 所以只要脚本从未通过 BitmapData 读过像素，CPU 那份就是纯冗余。
+    ///
+    /// 前提（由调用方保证）：`source.is_some()`（有 SWF 蓝本可重建）且
+    /// `avm2_object.is_none()`（脚本从未拿到 BitmapData，不会 getPixel/draw）。
+    pub fn release_cpu_pixels(&mut self) -> usize {
+        let bytes = self.pixels.len() * std::mem::size_of::<Color>();
+        if bytes == 0 {
+            return 0;
+        }
+        if self.source.is_none() {
+            return 0;
+        }
+        self.pixels = Vec::new();
+        CPU_PIXELS_RELEASED.fetch_add(1, Ordering::Relaxed);
+        CPU_PIXELS_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        bytes
+    }
+
+    /// 当前 CPU 像素数量（用于判断是否还有可释放的）。
+    pub fn pixels_len(&self) -> usize {
+        self.pixels.len()
+    }
+
+
     pub fn new(width: u32, height: u32, transparency: bool, fill_color: u32) -> Self {
         // SXDffle：脚本 `new BitmapData()` 的像素缓冲单独记一个标签。
         // 之前它能落到「AS3执行」这个大类里，和数组/ByteArray 混在一起，

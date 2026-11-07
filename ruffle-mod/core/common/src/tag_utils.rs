@@ -558,8 +558,8 @@ impl SwfMovieData {
         // 但游戏已经明确 `unload` 过了 —— 它自己说「不要了」。
         // 这里改成：卸载 10 秒后，只要时间轴也停了 10 秒，就摘。
         // 比原来快一个数量级，同时保留「真的还在播就不动」的安全底线。
-        // SXDffle 0.261160：冷却从常量改成旋钮（调试窗口可调）。
-        let unload_cool = crate::tune::get(crate::tune::SWEEP_UNLOAD_COOL).max(0) as u32;
+        // 0.261320：冷却常量固定为 5 秒，与「判定可回收后 5 秒内全部回收」一致。
+        let unload_cool: u32 = 5;
         if let Some(since_unload) = self.unloaded_secs_ago(now_secs) {
             if since_unload < unload_cool {
                 return false;

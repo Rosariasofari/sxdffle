@@ -201,39 +201,11 @@ impl<'gc> Bitmap<'gc> {
         //
         // 注意：只处理 SWF 里的静态位图（位图 tag），不碰 AS 用 new BitmapData()
         // 创建的对象 —— 后者的尺寸是脚本逻辑的一部分，改了会算错布局。
-        // SXDffle 0.261163：阈值改成运行时旋钮（调试面板「静态图降采样长边」）。
-        let max_bitmap_side =
-            ruffle_common::tune::get(ruffle_common::tune::BMP_MAX_SIDE).clamp(64, 2048) as u32;
-        let max_side = width.max(height);
-        if max_side > max_bitmap_side {
-            let step = max_side.div_ceil(max_bitmap_side);
-            let new_w = width.div_ceil(step).max(1);
-            let new_h = height.div_ceil(step).max(1);
-            // 按目标索引采样（而不是 while x < width），保证刚好 new_w × new_h 个点。
-            // 之前的写法在 width 不能被 step 整除时会多采一列，
-            // 长度校验随即失败，整张图被静默跳过 —— 真机上表现为「降采样 0 张」。
-            let mut small = Vec::with_capacity((new_w * new_h) as usize);
-            for j in 0..new_h {
-                let y = j * step;
-                let row = (y * width) as usize;
-                for i in 0..new_w {
-                    let x = i * step;
-                    let px = pixels
-                        .get(row + x as usize)
-                        .copied()
-                        .unwrap_or(crate::bitmap::bitmap_data::Color::from(0u32));
-                    small.push(px);
-                }
-            }
-            debug_assert_eq!(small.len(), (new_w * new_h) as usize);
-            crate::bitmap::bitmap_data::note_bitmap_downscale(
-                (width as usize) * (height as usize) * 4,
-                (new_w as usize) * (new_h as usize) * 4,
-            );
-            pixels = small;
-            width = new_w;
-            height = new_h;
-        }
+        // 0.261322：**删除降采样逻辑**（目标要求不降采样）。
+        //
+        // 原实现按 `bmp.max.side`（默认 384px）做整数倍抽样，实测省下约 2.5GB 显存，
+        // 代价是画质与「和 Flash 对齐」相悖。按目标，这里不再降采样：
+        // 位图按原始尺寸解码。显存问题交给「位图/纹理可弃」策略解决，而不是降画质。
 
         let bitmap_data = BitmapData::new_with_pixels(mc, width, height, transparency, pixels);
         // 记录来源：Library 里保留着这个 character 的压缩原始数据（CompressedBitmap），

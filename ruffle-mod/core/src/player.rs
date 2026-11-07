@@ -2261,23 +2261,15 @@ impl Player {
             // 总加载时间不变（甚至略长），但用户看得见进展。
             LoadBehavior::Streaming => (
                 ExecutionLimit::with_max_ops_and_time(
-                    ruffle_common::tune::get(ruffle_common::tune::AVM2_OPS_TICK)
-                        .clamp(200, 200_000) as usize,
-                    Duration::from_millis(
-                        ruffle_common::tune::get(ruffle_common::tune::AVM2_MS_TICK)
-                            .clamp(1, 200) as u64,
-                    ),
+                    2_000usize,
+                    Duration::from_millis(1),
                 ),
                 true,
             ),
             LoadBehavior::Delayed => (
                 ExecutionLimit::with_max_ops_and_time(
-                    ruffle_common::tune::get(ruffle_common::tune::AVM2_OPS_TICK)
-                        .clamp(200, 200_000) as usize,
-                    Duration::from_millis(
-                        ruffle_common::tune::get(ruffle_common::tune::AVM2_MS_TICK)
-                            .clamp(1, 200) as u64,
-                    ),
+                    2_000usize,
+                    Duration::from_millis(1),
                 ),
                 false,
             ),
@@ -2810,6 +2802,14 @@ impl Player {
         gc_arena::slab_reclaim_stats()
     }
 
+    /// 0.261324：累计分配数（单调递增），用于「分配量驱动」的 GC 节奏。
+    pub fn gc_allocated(&self) -> usize {
+        match self.gc_arena.try_borrow() {
+            Ok(arena) => arena.metrics().allocated_gcs(),
+            Err(_) => 0,
+        }
+    }
+
     pub fn gc_stats(&self) -> (usize, f64) {
         match self.gc_arena.try_borrow() {
             Ok(arena) => {
@@ -2861,7 +2861,7 @@ impl Player {
         if let Ok(mut arena) = self.gc_arena.try_borrow_mut() {
             // SXDffle 0.261160：债务额度可调（调试窗口里的「完整 GC 债务」）。
             arena.metrics().adjust_debt(
-                ruffle_common::tune::get(ruffle_common::tune::GC_DEBT_FULL).max(100_000) as f64,
+                50_000_000.0, // 0.261321：完整 GC 债务固定（删旋钮）
             );
             arena.collect_debt();
         }
@@ -2934,7 +2934,7 @@ impl Player {
         let before = self.gc_stats().0;
         if let Ok(mut arena) = self.gc_arena.try_borrow_mut() {
             arena.metrics().adjust_debt(
-                ruffle_common::tune::get(ruffle_common::tune::GC_DEBT_SLICE).max(100_000) as f64,
+                12_500_000.0 // 0.261321：分次 GC 债务固定（删旋钮）,
             );
             arena.collect_debt();
         }
@@ -2943,6 +2943,16 @@ impl Player {
     }
 
     /// SXDffle：可重建位图的像素字节与个数。
+    /// 0.261324：已释放的 CPU 像素 `(字节, 张数)`。
+    /// 0.261327：上次读取以来被跳过的孤儿数。
+    pub fn orphan_skipped() -> usize {
+        crate::orphan_manager::take_orphan_skipped()
+    }
+
+    pub fn cpu_pixels_freed() -> (usize, usize) {
+        crate::bitmap::bitmap_data::cpu_pixels_stats()
+    }
+
     pub fn rebuildable_bitmaps() -> (usize, usize) {
         crate::bitmap::bitmap_data::rebuildable_stats()
     }

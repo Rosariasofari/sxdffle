@@ -778,12 +778,9 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     //
                     // 只在同一张图反复失败（默认 3 次）之后才替换：
                     // 游戏也可能拿 404 当「这个资源不存在」的探测，第一次就顶会改分支。
-                    if status == 404
-                        && ruffle_common::tune::get(ruffle_common::tune::IMG_404) != 0
-                        && is_image_url(&url)
-                    {
-                        let tries = ruffle_common::tune::get(ruffle_common::tune::IMG_404_TRIES)
-                            .clamp(1, 100) as u32;
+                    // 0.261323：404 兜底固定开启（3 次后顶上），去掉旋钮。
+                    if status == 404 && is_image_url(&url) {
+                        let tries = 3u32;
                         let n = note_image_404(&url);
                         if n >= tries {
                             warn!(

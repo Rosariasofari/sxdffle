@@ -640,8 +640,9 @@ impl<'gc> Library<'gc> {
         // 二是如果某类库游戏后面还要 `getDefinition`，一次性全丢会让问题
         // 从「偶发缺帧」直接变成「必崩」。80 部/轮 ≈ 15 秒消化一批，
         // 既能在一分钟内回落，又能把风险摊开。
-        let max_per_sweep =
-            ruffle_common::tune::get(ruffle_common::tune::SWEEP_PER_ROUND).max(1) as usize;
+        // 0.261320：单轮上限固定（去掉旋钮）。判定可回收后要在 5 秒内收完，
+        // 所以一轮放大到 1024 部，不再分批消化。
+        let max_per_sweep = 1024usize;
         for movie in movies {
             if n >= max_per_sweep {
                 break;

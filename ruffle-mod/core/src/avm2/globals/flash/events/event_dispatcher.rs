@@ -54,7 +54,7 @@ pub fn add_event_listener<'gc>(
     // 否则开关一关，日志里永远是 0%，看不出游戏到底有没有用弱引用。
     let requested_weak = args.get_bool(4);
     let use_weak =
-        requested_weak && ruffle_common::tune::get(ruffle_common::tune::WEAK_LISTENERS) != 0;
+        requested_weak; // 0.261323：去掉 weak.listeners 旋钮，恢复标准语义
     // SXDffle：统计游戏到底用不用弱引用 —— 这是「能否靠弱引用拆掉 411MB 的
     // 显示数据」唯一的判据。如果全是 false，说明这条路不通，得换打法。
     crate::avm2::events::note_listener_add(requested_weak);

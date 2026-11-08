@@ -46,6 +46,13 @@ use std::any::Any;
 /// 稳态帧完全看不到。而稳态帧恰恰是 56ms/18fps 的主体。
 static RENDER_US_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+/// 0.261360：**帧时间直方图**（每 4ms 一档，最多 1.02s）。
+///
+/// 356 日志只有「长帧 >120ms」的记录，看不到 p50/p95/p99 ——
+/// 而没有分位数就无法判断「是否几乎 60fps」这个目标。
+/// 每帧只做一次原子自增，代价可忽略。
+static FRAME_HIST: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
 /// SXDffle 0.261186：**tick 的累计耗时与轮数**。
 ///
 /// 主循环是 `try_recv` + 立即 tick（没有 sleep），而 `Player::tick()` 只对
@@ -2284,6 +2291,12 @@ fn render_thread(
                 }
                 last_present = Instant::now();
                 frames.fetch_add(1, Ordering::Relaxed);
+                // 0.261360: frame time histogram (4ms buckets, tick+render).
+                {
+                    let frame_us = (tick_us + render_us) as u64;
+                    let bucket = ((frame_us / 4000) as usize).min(255);
+                    FRAME_HIST[bucket].fetch_add(1, Ordering::Relaxed);
+                }
                 if first_render {
                     log::info!("SXDffle embed: 首帧已渲染");
                     // 0.261356：机制自检一行打全，避免装到旧包还以为在测新机制。
@@ -4827,6 +4840,37 @@ fn render_thread(
                     bm_bytes / (1024 * 1024),
                     gc_pump_batches
                 );
+                // 0.261360: dump frame-time percentiles every 15s (same cadence as RSS).
+                {
+                    let mut hist = [0u64; 256];
+                    let mut total = 0u64;
+                    for i in 0..256 {
+                        hist[i] = FRAME_HIST[i].swap(0, Ordering::Relaxed);
+                        total += hist[i];
+                    }
+                    if total >= 30 {
+                        let pct = |p: f64| -> usize {
+                            let target = (total as f64 * p).ceil() as u64;
+                            let mut acc = 0u64;
+                            for i in 0..256 {
+                                acc += hist[i];
+                                if acc >= target {
+                                    return i * 4;
+                                }
+                            }
+                            1020
+                        };
+                        log::info!(
+                            "SXDffle embed: 帧时间分位 p50 {}ms · p90 {}ms · p95 {}ms · p99 {}ms · max {}ms · 样本 {} 帧",
+                            pct(0.50),
+                            pct(0.90),
+                            pct(0.95),
+                            pct(0.99),
+                            pct(0.999),
+                            total
+                        );
+                    }
+                }
                 // 运行期也要归还：一局页游每帧都会产生/丢弃整屏大小的纹理，
                 // allocator 只把它们留在空闲链表里，RSS 会以 ~4MB/帧 的速度涨到 1.5GB，
                 // 然后 C++ 侧分配失败 → SIGABRT。超过 800MB 就顺手 trim 一次。

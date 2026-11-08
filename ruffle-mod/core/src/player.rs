@@ -2774,6 +2774,11 @@ impl Player {
     }
 
     /// SXDffle 0.261174：撤掉闲置静态图的 GPU 纹理。返回 (撤下张数, 剩余持有纹理的张数)。
+    /// 0.261362：按总字节预算做 LRU 淘汰（Flash 渲染器做法）。返回 (撤下张数, 仍持有张数)。
+    pub fn release_textures_over_budget(&mut self, budget_bytes: usize) -> (usize, usize) {
+        self.update(|uc| uc.library.release_textures_over_budget(budget_bytes))
+    }
+
     pub fn release_stale_textures(&mut self, idle_secs: u32) -> (usize, usize) {
         let now = ruffle_common::tag_utils::SwfMovieData::now_secs();
         self.update(|uc| uc.library.release_stale_textures(now, idle_secs))

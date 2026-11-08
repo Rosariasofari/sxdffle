@@ -844,6 +844,55 @@ impl<'gc> Library<'gc> {
         (freed, left)
     }
 
+    /// 0.261362：**按预算做 LRU 淘汰**（Flash 渲染器的做法）。
+    ///
+    /// 361 真机日志：删掉降采样后 GPU 纹理（kgsl）从 298MB 涨到 **2198MB**，
+    /// 整机 RSS 4.8GB —— 因为原来的淘汰只看「闲置 ≥5 秒」，
+    /// 战报里几千张图每帧都在被画，一张都不满足条件。
+    ///
+    /// 这里改成按总字节预算：超过预算就按「最后一次绘制时间」从最冷的开始撤，
+    /// 撤到预算的 80% 为止（留滞后，避免每秒反复撤/传）。
+    /// 安全性不变：`compressed` 还在，下次画到重新解码上传。
+    pub fn release_textures_over_budget(&self, budget_bytes: usize) -> (usize, usize) {
+        let mut items: Vec<(u32, usize, CharacterId)> = Vec::new();
+        let mut total = 0usize;
+        for lib in self.movie_libraries.0.values() {
+            for (id, c) in lib.characters.iter() {
+                if let Character::Bitmap(b) = c {
+                    let bytes = b.texture_bytes();
+                    if bytes > 0 {
+                        total += bytes;
+                        items.push((b.last_used_secs(), bytes, *id));
+                    }
+                }
+            }
+        }
+        if total <= budget_bytes {
+            return (0, items.len());
+        }
+        let target = budget_bytes / 5 * 4;
+        items.sort_by_key(|x| x.0);
+        let mut freed = 0usize;
+        let mut now = total;
+        let mut left = items.len();
+        for (_t, _bytes, id) in items {
+            if now <= target {
+                break;
+            }
+            for lib in self.movie_libraries.0.values() {
+                if let Some(Character::Bitmap(b)) = lib.characters.get(&id) {
+                    let bytes = b.texture_bytes();
+                    if bytes > 0 && b.release_texture() {
+                        now = now.saturating_sub(bytes);
+                        freed += 1;
+                        left = left.saturating_sub(1);
+                    }
+                    break;
+                }
+            }
+        }
+        (freed, left)
+    }
     /// SXDffle 0.261222：**撤下「整部电影已冷」的静态图纹理**。
     ///
     /// 与 `release_stale_textures` 的区别：那条按「每张图各自的 idle」判，

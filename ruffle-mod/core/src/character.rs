@@ -130,6 +130,20 @@ impl<'gc> BitmapCharacter<'gc> {
         }
     }
 
+    /// 0.261362：当前这条纹理占的字节（没纹理时为 0）。
+    pub fn texture_bytes(&self) -> usize {
+        if self.handle.borrow().is_some() {
+            self.tex_bytes.get()
+        } else {
+            0
+        }
+    }
+
+    /// 0.261362：最后一次被绘制的时间（秒）。
+    pub fn last_used_secs(&self) -> u32 {
+        self.last_used.get()
+    }
+
     /// 当前是否持有 GPU 纹理。
     pub fn has_texture(&self) -> bool {
         self.handle.borrow().is_some()

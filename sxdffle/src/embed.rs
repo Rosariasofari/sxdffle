@@ -4421,6 +4421,33 @@ fn render_thread(
                             }
                         }
                     }
+                    // 0.261362：**按字节预算做 LRU 淘汰**（Flash 渲染器的做法）。
+                    //
+                    // 361 真机：删降采样后 kgsl 从 298MB 涨到 2198MB、RSS 4.8GB。
+                    // 原来的淘汰只看「闲置 ≥5s」，战报里每张图都在被画 → 一张都不撤。
+                    // 这里改成硬预算：超预算就按最后绘制时间从最冷的撤。
+                    {
+                        const TEX_BUDGET_BYTES: usize = 400 * 1024 * 1024;
+                        if advancing && !load_bursting && cur_tex >= TEX_BUDGET_BYTES {
+                            let r = player
+                                .try_lock()
+                                .ok()
+                                .map(|mut p| p.release_textures_over_budget(TEX_BUDGET_BYTES));
+                            if let Some((bn, bleft)) = r {
+                                if bn > 0 {
+                                    let (after, _) = ruffle_render_wgpu::texture_gpu_stats();
+                                    log::info!(
+                                        "SXDffle embed: 预算淘汰纹理 {} 张（预算 {}MB · 仍持有 {} 张）· GPU 纹理 {}MB → {}MB",
+                                        bn,
+                                        TEX_BUDGET_BYTES / (1024 * 1024),
+                                        bleft,
+                                        cur_tex / (1024 * 1024),
+                                        after / (1024 * 1024)
+                                    );
+                                }
+                            }
+                        }
+                    }
                     if floor > 0 && cur_tex >= floor && advancing {
                         // 这里在监控线程里：拿不到锁就跳过，不能阻塞渲染。
                         let released = player

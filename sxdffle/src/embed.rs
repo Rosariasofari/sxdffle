@@ -571,11 +571,26 @@ fn ensure_mem_monitor() {
                             .map(|(name, m)| format!("{}={}MB", name, m))
                             .collect();
                         log::warn!(
-                            "SXDffle mem: RSS {}MB · raw 落盘 {} 份/{}MB映射（本轮再丢 {} 份）· 映射 TOP {}",
+                            "SXDffle mem: RSS {}MB · raw 落盘 {} 份/{}MB映射（本轮再丢 {} 份）· GPU 账本 位图 {}MB / 静态 {}MB / 网格 {}MB · 映射 TOP {}",
                             mb,
                             f_n,
                             f_b / (1024 * 1024),
                             rn,
+                            {
+                                // 0.261367：**三个 GPU 计数器与 kgsl 差一个数量级**（365：92 / 407 / 1477MB），
+                                // 先把它们并排打出来，下一份日志才能判断 1GB 缺口在哪一类。
+                                let (gpu_bm, _gpu_n) = ruffle_render_wgpu::texture_gpu_stats();
+                                gpu_bm / (1024 * 1024)
+                            },
+                            {
+                                let (_n, bytes, _saved) =
+                                    ruffle_core::bitmap::bitmap_data::art_texture_stats();
+                                bytes / (1024 * 1024)
+                            },
+                            {
+                                let (mb_bytes, _n) = ruffle_render_wgpu::mesh_gpu_stats();
+                                mb_bytes / (1024 * 1024)
+                            },
                             line.join(" · ")
                         );
                     }

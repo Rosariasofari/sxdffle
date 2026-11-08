@@ -53,6 +53,12 @@ static RENDER_US_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// 每帧只做一次原子自增，代价可忽略。
 static FRAME_HIST: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 
+/// 0.261368：最近一次采样的 GPU 实测（/dev/kgsl-3d0，MB）。
+///
+/// 365 证明我们的账本（407MB）与 kgsl（1477MB）差一个数量级，
+/// 所以淘汰策略不能再只看账本，必须用内核实测当信号。
+static LAST_KGSL_MB: AtomicU64 = AtomicU64::new(0);
+
 /// SXDffle 0.261186：**tick 的累计耗时与轮数**。
 ///
 /// 主循环是 `try_recv` + 立即 tick（没有 sleep），而 `Player::tick()` 只对
@@ -566,6 +572,10 @@ fn ensure_mem_monitor() {
                         let top_n = 8usize
                             .clamp(3, 20) as usize;
                         let top = mem_top_mappings(top_n);
+                        // 0.261368：把内核实测的 GPU 占用存下来，淘汰策略用它当信号。
+                        if let Some((_, k)) = top.iter().find(|(n, _)| n.contains("kgsl")) {
+                            LAST_KGSL_MB.store(*k, Ordering::Relaxed);
+                        }
                         let line: Vec<String> = top
                             .iter()
                             .map(|(name, m)| format!("{}={}MB", name, m))
@@ -4460,6 +4470,35 @@ fn render_thread(
                                         after / (1024 * 1024)
                                     );
                                 }
+                            }
+                        }
+                    }
+                    // 0.261368：**kgsl 当信号的淘汰**。
+                    //
+                    // 365：账本 407MB、kgsl 1477MB —— 只看账本的预算淘汰压不动真正的显存。
+                    // 这里用内核实测值：超过 900MB 就把位图账本砍到 1/4，等下一个采样周期看效果。
+                    {
+                        let kgsl_mb = LAST_KGSL_MB.load(Ordering::Relaxed);
+                        if advancing && !load_bursting && kgsl_mb > 900 {
+                            let (_an, art_b, _) = ruffle_core::bitmap::bitmap_data::art_texture_stats();
+                            let (_bn, bm_b) = ruffle_core::bitmap::bitmap_data::bitmap_stats();
+                            let ledger = art_b.saturating_add(bm_b);
+                            let budget = ledger / 4;
+                            let r = player
+                                .try_lock()
+                                .ok()
+                                .map(|mut p| p.release_textures_over_budget(budget));
+                            if let Some((kn, kleft)) = r {
+                                let (after, _) = ruffle_render_wgpu::texture_gpu_stats();
+                                log::warn!(
+                                    "SXDffle embed: kgsl 超预算淘汰 {} 张（kgsl {}MB · 账本 {}MB → 目标 {}MB · 仍持有 {} 张）· 账本后 {}MB",
+                                    kn,
+                                    kgsl_mb,
+                                    ledger / (1024 * 1024),
+                                    budget / (1024 * 1024),
+                                    kleft,
+                                    after / (1024 * 1024)
+                                );
                             }
                         }
                     }

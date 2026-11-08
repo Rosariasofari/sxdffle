@@ -406,6 +406,27 @@ pub fn draw_call_count() -> usize {
 // =======================================================================
 const POOL_CAP_BYTES: usize = 96 * 1024 * 1024;
 
+/// 0.261373：记住渲染线程 id —— 只有它创建纹理，也就只有它的 TLS 池有意义。
+/// 其它线程（例如 GC 线程）归还的句柄直接丢弃：放进别的线程 TLS 里永远不会被取用，
+/// 那等于换了个地方泄漏。
+static POOL_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
+
+/// 由后端在创建时登记渲染线程。
+pub fn set_pool_thread(tid: std::thread::ThreadId) {
+    if let Ok(mut g) = POOL_THREAD.lock() {
+        *g = Some(tid);
+    }
+}
+
+fn on_pool_thread() -> bool {
+    POOL_THREAD
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|tid| tid == std::thread::current().id())
+        .unwrap_or(false)
+}
+
 thread_local! {
     static POOL: std::cell::RefCell<Vec<(u32, u32, BitmapHandle)>> = const { std::cell::RefCell::new(Vec::new()) };
     static POOL_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -439,6 +460,10 @@ pub fn take_pooled_handle(width: u32, height: u32) -> Option<BitmapHandle> {
 
 /// 归还一张位图纹理（池满则交给驱动）。
 pub fn return_pooled_handle(width: u32, height: u32, handle: BitmapHandle) {
+    if !on_pool_thread() {
+        drop(handle);
+        return;
+    }
     let bytes = (width as usize) * (height as usize) * 4;
     POOL.with(|pool| {
         let mut pool = pool.borrow_mut();

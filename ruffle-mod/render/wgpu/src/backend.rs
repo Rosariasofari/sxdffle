@@ -447,6 +447,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
 
 /// 0.261372：注册「归还位图纹理到复用池」给 core。
 fn install_texture_pool_hook() {
+    crate::set_pool_thread(std::thread::current().id());
     ruffle_render::pool::set_return_fn(|w, h, handle| {
         crate::return_pooled_handle(w, h, handle);
     });

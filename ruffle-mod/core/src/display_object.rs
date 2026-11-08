@@ -171,6 +171,10 @@ impl BitmapCache {
             && let Some(actual_height) = NonZero::new(actual_height)
             && acceptable_size
         {
+            // 0.261373：换尺寸/重建前把旧纹理归还池（这条正是 churn 的主路径）。
+            if let Some(old) = self.bitmap.take() {
+                ruffle_render::pool::return_bitmap_handle(old.width, old.height, old.handle);
+            }
             let handle = renderer.create_empty_texture(actual_width, actual_height);
             self.bitmap = handle.ok().map(|handle| BitmapInfo {
                 width: actual_width.get(),
@@ -189,6 +193,13 @@ impl BitmapCache {
         // 0.261372：归还到渲染器复用池。
         if let Some(info) = self.bitmap.take() {
             ruffle_render::pool::return_bitmap_handle(info.width, info.height, info.handle);
+        }
+    }
+
+    /// 0.261373：缓存被丢弃时把纹理归还池（否则又是一次 churn）。
+    fn recycle(&mut self) {
+        if let Some(old) = self.bitmap.take() {
+            ruffle_render::pool::return_bitmap_handle(old.width, old.height, old.handle);
         }
     }
 

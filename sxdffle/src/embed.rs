@@ -4888,12 +4888,23 @@ fn render_thread(
                             1020
                         };
                         log::info!(
-                            "SXDffle embed: 帧时间分位 p50 {}ms · p90 {}ms · p95 {}ms · p99 {}ms · max {}ms · 样本 {} 帧",
+                            "SXDffle embed: 帧时间分位 p50 {}ms · p90 {}ms · p95 {}ms · p99 {}ms · 真实max {}ms · 样本 {} 帧",
                             pct(0.50),
                             pct(0.90),
                             pct(0.95),
                             pct(0.99),
-                            pct(0.999),
+                            // 0.261366：**真实最大值**。以前这里打的是 p99.9，
+                            // 名称却写 max —— 361 日志因此显示 max 168ms，
+                            // 而长帧记录里真实最大是 15.9 秒。分位数不能代替最大值。
+                            {
+                                let mut hi = 0usize;
+                                for i in 0..256 {
+                                    if hist[i] > 0 {
+                                        hi = i;
+                                    }
+                                }
+                                hi * 4
+                            },
                             total
                         );
                     }

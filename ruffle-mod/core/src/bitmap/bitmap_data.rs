@@ -1329,7 +1329,10 @@ impl<'gc> BitmapRawData<'gc> {
     /// 返回是否真的丢了一份。
     pub fn release_gpu_copy(&mut self) -> bool {
         if self.bitmap_handle.is_some() {
-            self.bitmap_handle = None;
+            // 0.261372：交给渲染器复用池（直接丢弃会让 GL 驱动滞留显存）。
+            if let Some(handle) = self.bitmap_handle.take() {
+                ruffle_render::pool::return_bitmap_handle(self.width, self.height, handle);
+            }
             // 标脏成「CPU 已修改」，下次 sync/bitmap_handle 会整张重新上传。
             self.dirty_state = DirtyState::CpuModified(PixelRegion {
                 x_min: 0,

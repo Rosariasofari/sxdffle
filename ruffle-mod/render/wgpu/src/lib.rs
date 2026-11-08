@@ -392,6 +392,65 @@ pub fn draw_call_count() -> usize {
     DRAW_CALLS.load(Ordering::Relaxed)
 }
 
+
+// =======================================================================
+// 0.261372：**位图纹理复用池（thread_local）** —— 治 churn / 治闪退。
+//
+// 369 真机：45 分钟纹理累计删除 **185,309 张**（存活仅 1,766），
+// 同期 kgsl 从 120MB 单调涨到 **3348MB**、RSS 到 5.6GB 后 SIGSEGV。
+// 机制：每张 AS3 BitmapData / cacheAsBitmap 缓存都建一张 GPU 纹理，销毁时
+// GL 驱动不立即归还显存 → 滞留累积。
+//
+// `BitmapHandle` 不是 Send/Sync（trait 只要求 Any + Debug），所以池子只能是
+// thread_local；我们的 GC 与渲染都在 sxdffle-embed 线程，满足这个前提。
+// =======================================================================
+const POOL_CAP_BYTES: usize = 96 * 1024 * 1024;
+
+thread_local! {
+    static POOL: std::cell::RefCell<Vec<(u32, u32, BitmapHandle)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static POOL_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static POOL_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static POOL_RETURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `(命中次数, 归还次数, 池当前字节)`。
+pub fn bitmap_pool_stats() -> (usize, usize, usize) {
+    (
+        POOL_HITS.with(|c| c.get()),
+        POOL_RETURNS.with(|c| c.get()),
+        POOL_BYTES.with(|c| c.get()),
+    )
+}
+
+/// 从池里取一张同尺寸纹理。
+pub fn take_pooled_handle(width: u32, height: u32) -> Option<BitmapHandle> {
+    POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if let Some(pos) = pool.iter().position(|(w, h, _)| *w == width && *h == height) {
+            let (w, h, handle) = pool.swap_remove(pos);
+            POOL_BYTES.with(|c| c.set(c.get().saturating_sub((w as usize) * (h as usize) * 4)));
+            POOL_HITS.with(|c| c.set(c.get() + 1));
+            Some(handle)
+        } else {
+            None
+        }
+    })
+}
+
+/// 归还一张位图纹理（池满则交给驱动）。
+pub fn return_pooled_handle(width: u32, height: u32, handle: BitmapHandle) {
+    let bytes = (width as usize) * (height as usize) * 4;
+    POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        let cur = POOL_BYTES.with(|c| c.get());
+        if cur + bytes <= POOL_CAP_BYTES && pool.len() < 512 {
+            pool.push((width, height, handle));
+            POOL_BYTES.with(|c| c.set(cur + bytes));
+            POOL_RETURNS.with(|c| c.set(c.get() + 1));
+        }
+    });
+}
+
 pub fn texture_gpu_stats() -> (usize, usize) {
     (
         GPU_TEX_BYTES.load(Ordering::Relaxed),

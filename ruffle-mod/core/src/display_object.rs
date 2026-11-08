@@ -186,7 +186,10 @@ impl BitmapCache {
     /// This should only be used in situations where you can't render to the cache and it needs to be
     /// temporarily disabled.
     fn clear(&mut self) {
-        self.bitmap = None;
+        // 0.261372：归还到渲染器复用池。
+        if let Some(info) = self.bitmap.take() {
+            ruffle_render::pool::return_bitmap_handle(info.width, info.height, info.handle);
+        }
     }
 
     fn bitmap(&self) -> Option<BitmapInfo> {

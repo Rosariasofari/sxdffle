@@ -228,6 +228,7 @@ impl WgpuRenderBackend<crate::target::TextureTarget> {
 
 impl<T: RenderTarget> WgpuRenderBackend<T> {
     pub fn new(descriptors: Arc<Descriptors>, target: T) -> Result<Self, Error> {
+        install_texture_pool_hook();
         if target.width() > descriptors.limits.max_texture_dimension_2d
             || target.height() > descriptors.limits.max_texture_dimension_2d
         {
@@ -442,6 +443,13 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             }) => unreachable!("Buffer must be Borrowed as it was set to be Borrowed earlier"),
         }
     }
+}
+
+/// 0.261372：注册「归还位图纹理到复用池」给 core。
+fn install_texture_pool_hook() {
+    ruffle_render::pool::set_return_fn(|w, h, handle| {
+        crate::return_pooled_handle(w, h, handle);
+    });
 }
 
 impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
@@ -1208,6 +1216,35 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         crate::note_texture_alloc(gpu_bytes);
 
         let texture_label = create_debug_label!("Bitmap");
+        // 0.261372：先从复用池拿同尺寸的；拿到就清成透明再复用。
+        if let Some(pooled) = crate::take_pooled_handle(width, height) {
+            let view = crate::as_texture(&pooled)
+                .texture
+                .create_view(&Default::default());
+            let mut encoder = self.descriptors.device.create_command_encoder(
+                &wgpu::CommandEncoderDescriptor {
+                    label: Some("Clear pooled bitmap"),
+                },
+            );
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Clear pooled bitmap pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+            }
+            self.descriptors.queue.submit(std::iter::once(encoder.finish()));
+            return Ok(pooled);
+        }
         let texture = self
             .descriptors
             .device

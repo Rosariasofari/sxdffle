@@ -660,8 +660,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         loop {
             let op = &opcodes[ip];
             ip += 1;
-            // 0.261229：真实指令计数（每帧清零，用来算真正的 ns/条）。
-            crate::avm2::opstats::note_real_op();
+            // 0.261359：**删除每指令计数**。
+            //
+            // `note_real_op()` 在解释器最热的一行做 TLS 访问 + 自增，
+            // 属于「不改变本质还影响性能发挥」的纯开销（目标第 1 条要求删掉）。
+            // 356 日志：tick 27.5ms，其中 scripts 5ms；解释器越热这笔开销越大。
             avm_debug!(self.avm2(), "Opcode: {op:?}");
 
             sxd_sample = sxd_sample.wrapping_add(1);
@@ -693,7 +696,20 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::PushUndefined => self.op_push_undefined(),
                 Op::Pop => self.op_pop(),
                 Op::Dup => self.op_dup(),
-                Op::GetLocal { index } => self.op_get_local(*index),
+                // 0.261359：超指令融合（GetLocal + GetLocal）。
+            //
+            // 356 日志「指令对 TOP」：GetLocal+GetLocal 213（第一位，远超第二名的 29）。
+            // 一次 dispatch 取两个局部变量，省掉一次 match 与循环开销。
+            Op::GetLocal { index } => {
+                let v1 = self.local_register(*index);
+                self.push_stack(v1);
+                if let Some(Op::GetLocal { index: index2 }) = opcodes.get(ip) {
+                    let v2 = self.local_register(*index2);
+                    self.push_stack(v2);
+                    ip += 1;
+                }
+                Ok(())
+            }
                 Op::SetLocal { index } => self.op_set_local(*index),
                 Op::StoreLocal { index } => self.op_store_local(*index),
                 Op::Kill { index } => self.op_kill(*index),

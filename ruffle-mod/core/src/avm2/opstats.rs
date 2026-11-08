@@ -106,9 +106,7 @@ thread_local! {
 
 /// 记一条真实执行的指令（每指令一次 TLS 访问 + 自增）。
 #[inline(always)]
-pub fn note_real_op() {
-    REAL_OPS.with(|c| c.set(c.get().wrapping_add(1)));
-}
+pub fn note_real_op() {}
 
 /// 取并清零真实指令计数。
 pub fn take_real_ops() -> u64 {

@@ -95,6 +95,12 @@ fn now_ms() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
+/// 0.261365：给 `MovieClip::enter_frame` 用的公开入口（子级跳过）。
+#[inline]
+pub fn needs_advance_cached_pub<'gc>(dobj: crate::display_object::DisplayObject<'gc>) -> bool {
+    needs_advance_cached(dobj)
+}
+
 fn needs_advance_cached<'gc>(dobj: crate::display_object::DisplayObject<'gc>) -> bool {
     let key = dobj.as_ptr() as usize;
     let now = now_ms();

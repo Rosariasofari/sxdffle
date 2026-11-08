@@ -2611,6 +2611,18 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
         let skip_frame = self.base().should_skip_next_enter_frame();
         //Child removals from looping gotos appear to resolve in reverse order.
         for child in self.iter_render_list().rev() {
+            // 0.261365：**子级也查一次「是否需要推进」**。
+            //
+            // 361 日志：孤儿 1651 个里 1091 个空叶子已经跳过，但 enter 段仍 7~8ms、
+            // 每帧 3784 次调用 —— 说明开销在「需要推进的子树内部」：
+            // 一个根在播，整棵静态子树仍被逐节点 enter_frame。
+            // 这里对每个子对象复用同一份判定缓存（500ms TTL + 播放变化失效），
+            // 静态子树的代价从「遍历整棵」降到「一次缓存命中」。
+            if !skip_frame && !crate::orphan_manager::needs_advance_cached_pub(child) {
+                crate::frame_lifecycle::SKIPPED_LEAF
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
             if skip_frame {
                 // If we're skipping our current frame, then we want to skip it for our children
                 // as well. This counts as the skipped frame for any children that already

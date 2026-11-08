@@ -535,6 +535,18 @@ static ART_TEX_SAVED: AtomicUsize = AtomicUsize::new(0);
 /// 过去 `ART_TEX_BYTES` 只加不减，所以「SWF静态图 9340 个/958MB」是
 /// **累计上传量**，而不是当前占用 —— 它比 `/dev/kgsl-3d0` 还大就是这个原因。
 /// 撤纹理之后必须减，否则永远看不出回收有没有真的发生。
+/// 0.261363：静态图纹理**上传时**记账。
+///
+/// 过去这份账只写在 `downsample_static_bitmap` 里，0.261357 删掉降采样后
+/// 记账整体失效 —— 361 日志里「SWF静态图 0 个/0MB」就是这么来的，
+/// 于是 GPU 2.2GB 纹理在归属表里完全看不见。现在改成注册纹理时记账。
+pub fn note_art_texture_alloc(bytes: usize) {
+    if bytes > 0 {
+        ART_TEX_COUNT.fetch_add(1, Ordering::Relaxed);
+        ART_TEX_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
 pub fn note_art_texture_free(bytes: usize) {
     if bytes > 0 {
         let _ = ART_TEX_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {

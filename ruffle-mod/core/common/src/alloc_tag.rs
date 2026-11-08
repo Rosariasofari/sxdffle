@@ -25,7 +25,7 @@ use std::cell::Cell;
 /// 是仅次于 GC slab 和 AS3执行 的第三大块，但它是个垃圾桶：
 /// tick、采样、JNI 消息、tokio 网络线程全都落在里面，没法动手。
 /// 拆成 tick / 采样 / 消息 三类之后，下次就能指到具体那一段。
-pub const TAG_COUNT: usize = 20;
+pub const TAG_COUNT: usize = 21;
 
 /// 0.261219：把 `宿主Tick` 那 318MB 再拆两刀。
 ///
@@ -39,6 +39,9 @@ pub const TAG_HOST_UPD: u8 = 18;
 /// 219 的结论是否定的：网络 <8MB、Update <8MB，那 337MB 不在那里。
 /// 剩下唯一的可能就是每帧的 `run_frame`（显示列表、动作队列、clip 构造）。
 pub const TAG_ENGINE_FRAME: u8 = 19;
+
+/// 0.261363：`run_all_phases_avm2` 里 **construct 阶段** 的分配。
+pub const TAG_CONSTRUCT_FRAME: u8 = 20;
 
 /// tick 阶段（`Player::tick`：update / timers / sockets / run_frame 之外的部分）。
 pub const TAG_HOST_TICK: u8 = 14;
@@ -71,6 +74,9 @@ pub const NAMES: [&str; TAG_COUNT] = [
     "宿主网络",
     "宿主Update",
     "引擎帧",
+    // 0.261363：把「引擎帧」再拆一刀 —— 361 日志里 16K-64K 档的「引擎帧」占 182MB，
+    // 需要知道它是「构造帧时创建对象」还是「帧内其它分配」。
+    "构造帧",
 ];
 
 thread_local! {

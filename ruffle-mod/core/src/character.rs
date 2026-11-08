@@ -99,8 +99,9 @@ impl<'gc> BitmapCharacter<'gc> {
         // 但代价是画面糊。像素可弃 + 纹理预算 LRU 已经接管了显存压力，
         // 不再需要用画质换内存。
         // 记账：这条纹理占多少字节。撤下时按同一个数减回去。
-        self.tex_bytes
-            .set(decoded.data().len());
+        let tex_bytes = decoded.data().len();
+        self.tex_bytes.set(tex_bytes);
+        crate::bitmap::bitmap_data::note_art_texture_alloc(tex_bytes);
         let new_handle = backend.register_bitmap(decoded)?;
         *self.handle.borrow_mut() = Some(new_handle.clone());
         Ok(new_handle)

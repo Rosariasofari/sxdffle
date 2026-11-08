@@ -183,6 +183,8 @@ pub fn run_all_phases_avm2<'gc>(context: &mut UpdateContext<'gc>) {
 
     let t1 = std::time::Instant::now();
     *context.frame_phase = FramePhase::Construct;
+    // 0.261363：construct 阶段单独打分配标签（361：16K-64K 档「引擎帧」182MB，来源未知）。
+    let _sxd_tag = crate::alloc_tag::Guard::new(crate::alloc_tag::TAG_CONSTRUCT_FRAME);
     OrphanManager::each_orphan_obj(context, |orphan, context| {
         orphan.construct_frame(context);
     });

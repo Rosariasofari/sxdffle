@@ -581,7 +581,7 @@ fn ensure_mem_monitor() {
                             .map(|(name, m)| format!("{}={}MB", name, m))
                             .collect();
                         log::warn!(
-                            "SXDffle mem: RSS {}MB · raw 落盘 {} 份/{}MB映射（本轮再丢 {} 份）· GPU 账本 位图 {}MB / 静态 {}MB / 网格 {}MB · 映射 TOP {}",
+                            "SXDffle mem: RSS {}MB · raw 落盘 {} 份/{}MB映射（本轮再丢 {} 份）· GPU 账本 位图 {}MB / 静态 {}MB / 网格 {}MB · 纹理累计删除 {} 张 · 映射 TOP {}",
                             mb,
                             f_n,
                             f_b / (1024 * 1024),
@@ -600,6 +600,11 @@ fn ensure_mem_monitor() {
                             {
                                 let (mb_bytes, _n) = ruffle_render_wgpu::mesh_gpu_stats();
                                 mb_bytes / (1024 * 1024)
+                            },
+                            // 0.261369：纹理累计建/删（判断 kgsl 高是不是驱动滞留）。
+                            {
+                                let (_an, _ab, fn_, _fb) = ruffle_render_wgpu::texture_churn_stats();
+                                fn_
                             },
                             line.join(" · ")
                         );

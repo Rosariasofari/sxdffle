@@ -399,10 +399,32 @@ pub fn texture_gpu_stats() -> (usize, usize) {
     )
 }
 
+/// 0.261369：**纹理分配/释放的累计计数与字节**。
+///
+/// 368 数据疑点：战报里 kgsl 480→1132→1489，而位图账本 590→288 反向下降。
+/// 若「累计建/删」远大于存活数，说明 kgsl 高是**驱动对释放纹理的滞留**（churn），
+/// 而不是我们真的还持有那么多 —— 那策略应该是减少创建/销毁，而不是继续压账本。
+static GPU_TEX_ALLOC_N: AtomicUsize = AtomicUsize::new(0);
+static GPU_TEX_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static GPU_TEX_FREE_N: AtomicUsize = AtomicUsize::new(0);
+static GPU_TEX_FREE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// `(累计建张数, 累计建字节, 累计删张数, 累计删字节)`。
+pub fn texture_churn_stats() -> (usize, usize, usize, usize) {
+    (
+        GPU_TEX_ALLOC_N.load(Ordering::Relaxed),
+        GPU_TEX_ALLOC_BYTES.load(Ordering::Relaxed),
+        GPU_TEX_FREE_N.load(Ordering::Relaxed),
+        GPU_TEX_FREE_BYTES.load(Ordering::Relaxed),
+    )
+}
+
 pub(crate) fn note_texture_alloc(bytes: usize) {
     if bytes > 0 {
         GPU_TEX_BYTES.fetch_add(bytes, Ordering::Relaxed);
         GPU_TEX_COUNT.fetch_add(1, Ordering::Relaxed);
+        GPU_TEX_ALLOC_N.fetch_add(1, Ordering::Relaxed);
+        GPU_TEX_ALLOC_BYTES.fetch_add(bytes, Ordering::Relaxed);
     }
 }
 
@@ -410,6 +432,8 @@ pub(crate) fn note_texture_free(bytes: usize) {
     if bytes > 0 {
         GPU_TEX_BYTES.fetch_sub(bytes, Ordering::Relaxed);
         GPU_TEX_COUNT.fetch_sub(1, Ordering::Relaxed);
+        GPU_TEX_FREE_N.fetch_add(1, Ordering::Relaxed);
+        GPU_TEX_FREE_BYTES.fetch_add(bytes, Ordering::Relaxed);
     }
 }
 

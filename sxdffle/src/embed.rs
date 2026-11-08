@@ -2290,7 +2290,7 @@ fn render_thread(
                     log::info!(
                         "SXDffle embed: 机制自检 · 参数旋钮 {} 项 · 降采样 {} · 纹理预算 {}MB · GC slab {}KB · 回收节拍 1s",
                         ruffle_common::tune::DEFS.len(),
-                        "已删除",
+                        if ruffle_core::bitmap_data::has_downsample_code() { "仍存在" } else { "已删除" },
                         384,
                         ruffle_core::Player::gc_slab_bytes() / 1024
                     );

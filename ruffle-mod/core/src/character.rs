@@ -94,10 +94,10 @@ impl<'gc> BitmapCharacter<'gc> {
         // SXDffle：解码+上传期间的分配记到「位图解码」
         let _sxd_tag = crate::alloc_tag::Guard::new(2);
         let decoded = self.compressed.decode()?;
-        // 内测魔改版：静态美术解码后先降到 320 以内再上 GPU。
-        // 上下文见 bitmap_data::downsample_static_bitmap 的注释：
-        // 这批纹理是 1.2GB 里的一多半，且 UV 已归一化，缩纹理不影响几何。
-        let decoded = crate::bitmap::bitmap_data::downsample_static_bitmap(decoded, 320);
+        // 0.261357：**删除最后一处降采样**（目标要求不降采样）。
+        // 之前这里把静态美术降到 320 以内再上 GPU，日志显示累计「省下 2236MB」，
+        // 但代价是画面糊。像素可弃 + 纹理预算 LRU 已经接管了显存压力，
+        // 不再需要用画质换内存。
         // 记账：这条纹理占多少字节。撤下时按同一个数减回去。
         self.tex_bytes
             .set(decoded.data().len());

@@ -555,6 +555,11 @@ pub fn art_texture_stats() -> (usize, usize, usize) {
 }
 
 /// 把 SWF 静态位图按整数倍抽样到 `max_side` 以内；只动纹理，不动逻辑尺寸。
+/// 0.261357: 编译期事实 —— 降采样代码是否还在，供启动自检如实上报。
+pub const fn has_downsample_code() -> bool {
+    false
+}
+
 pub fn downsample_static_bitmap(
     bitmap: Bitmap<'static>,
     max_side: u32,

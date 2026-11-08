@@ -1386,9 +1386,23 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     ) -> Result<(), Error<'gc>> {
         // main path for dynamic names
         let multiname = multiname.fill_with_runtime_params(self)?;
+        // 0.261361：慢帧窗口内给属性访问计时，回答「哪个属性一次要几毫秒」。
+        // 平时只是一次原子读，代价可忽略。
+        let slow = crate::sxd_watch::slow_active();
+        let t0 = if slow { Some(std::time::Instant::now()) } else { None };
         let object = self.pop_stack().null_check(self, Some(&multiname))?;
 
         let value = object.get_property(&multiname, self)?;
+        if let Some(t0) = t0 {
+            let us = t0.elapsed().as_micros() as u64;
+            if us >= 2000 {
+                let name = multiname
+                    .local_name()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                tracing::warn!("SXDffle 慢属性 {}µs · {}", us, name);
+            }
+        }
         self.push_stack(value);
 
         Ok(())

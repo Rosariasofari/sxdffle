@@ -399,6 +399,8 @@ pub fn tick(method: crate::avm2::Method<'_>, opname: &str) {
     if now.saturating_sub(last) < 400_000 {
         return;
     }
+    // 0.261361：进入慢帧记录窗口（3 秒），属性慢路径据此决定是否计时。
+    mark_slow_active();
     if LAST_RECORD_US
         .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
         .is_err()
@@ -435,6 +437,24 @@ pub fn tick(method: crate::avm2::Method<'_>, opname: &str) {
 }
 
 /// 取一份「还新鲜」的慢帧快照（2 秒内写入的）。
+/// 0.261361：**是否有慢帧正在记录**（无锁、极便宜）。
+///
+/// 356 日志的「慢帧现场」显示战报 `War:enterFrameHandler` 里
+/// `GetPropertyFast 824次/2643ms`（单次 3.2ms）—— 属性访问里藏着几毫秒的原生工作。
+/// 但当时只记了指令名，没有属性名。这里给属性慢路径加一次性计时。
+static SLOW_SINCE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 标记慢帧记录窗口（由 `tick` 在检测到慢帧时调用）。
+pub fn mark_slow_active() {
+    SLOW_SINCE_US.store(now_us().saturating_add(3_000_000), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 当前是否处于慢帧窗口（3 秒）。
+#[inline]
+pub fn slow_active() -> bool {
+    now_us() < SLOW_SINCE_US.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn peek_slow() -> Option<SlowFrame> {
     let now = now_us();
     let guard = SLOW.try_lock().ok()?;

@@ -133,7 +133,12 @@ pub fn heap_byte_stats() -> (usize, usize, usize) {
 // 块越小，同样的「剩几个活对象」浪费越少，而且一整块变空的概率更高
 // （块里对象少 → 更容易全空 → 更容易 munmap 还给系统）。
 // 代价是 slab 数量翻倍（mmap 次数增加），每次 mmap 微秒级，相对 2GB 的堆不算什么。
-const SLAB_BYTES: usize = 128 * 1024; // 128KB
+// 0.261358：128KB → 32KB。
+//
+// 356 真机日志：4866 片 slab 里，稀疏 945 + 极稀疏 381 + 空 4 = 27% 利用不足，
+// GC slab 合计 437MB，其中约 100MB 是「片尾没用完的空间」。
+// 32KB 片把片内浪费按比例缩小到 1/4，回收粒度也更细（一次回收只丢 32KB）。
+const SLAB_BYTES: usize = 32 * 1024; // 32KB
 const CLASS_STEP: usize = 16;
 const MAX_SMALL: usize = 1024;
 const NUM_CLASSES: usize = MAX_SMALL / CLASS_STEP + 1;

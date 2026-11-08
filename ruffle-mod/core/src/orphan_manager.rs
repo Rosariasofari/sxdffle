@@ -49,7 +49,11 @@ pub struct OrphanManager<'gc> {
     orphans: Vec<DisplayObjectWeak<'gc>>,
 }
 
-/// 0.261326：**这棵子树本帧是否有事可做**（判定结果缓存 30ms）。
+/// 0.261357：**这棵子树本帧是否有事可做**（判定结果缓存 500ms）。
+///
+/// 356 真机日志：每帧 43.5ms > 原来 30ms 的 TTL → 缓存**每帧必然过期**，
+/// 于是每帧都对 1900 个孤儿重做一次 DFS（enter 段 11ms、7040 次调用/帧）。
+/// TTL 提到 500ms，并把「播放状态变化」作为精确失效条件（见 set_playing）。
 ///
 /// 只看两件事：有 MovieClip 在播放、或有排队 tag。
 /// 其余（静止 clip、无 tag）在 `enter_frame` 里什么都不做。
@@ -97,7 +101,7 @@ fn needs_advance_cached<'gc>(dobj: crate::display_object::DisplayObject<'gc>) ->
     if let Ok(mut g) = NEEDS_CACHE.lock() {
         let map = g.get_or_insert_with(std::collections::HashMap::new);
         if let Some((t0, v)) = map.get(&key) {
-            if now.saturating_sub(*t0) < 30 {
+            if now.saturating_sub(*t0) < 500 {
                 return *v;
             }
         }
@@ -112,6 +116,18 @@ fn needs_advance_cached<'gc>(dobj: crate::display_object::DisplayObject<'gc>) ->
         subtree_needs_advance(dobj)
     }
 }
+/// 0.261357：播放状态变化时精确失效「是否需要推进」的判定缓存。
+///
+/// 缓存有效期拉到 500ms 后，唯一会让判定变错的真实事件就是
+/// 「某个 clip 开始/停止播放」——它比按时间猜更准，而且是低频事件。
+pub fn clear_needs_cache() {
+    if let Ok(mut g) = NEEDS_CACHE.lock() {
+        if let Some(m) = g.as_mut() {
+            m.clear();
+        }
+    }
+}
+
 impl<'gc> OrphanManager<'gc> {
     /// 当前孤儿数（每帧都要全量遍历，数量直接决定帧成本）。
     pub fn len(&self) -> usize {
@@ -193,7 +209,7 @@ pub fn each_orphan_obj(
             if !seen.insert(dobj.as_ptr()) {
                 continue;
             }
-            // 0.261326：整棵静态子树跳过（判定结果缓存 30ms，避免每帧 DFS 把收益吃掉）。
+            // 整棵静态子树跳过（判定结果缓存 500ms，避免每帧 DFS 把收益吃掉）。
             if !needs_advance_cached(dobj) {
                 ORPHAN_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 continue;

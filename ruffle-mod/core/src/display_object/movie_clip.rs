@@ -3445,6 +3445,11 @@ impl<'gc> MovieClipData<'gc> {
     }
 
     fn set_playing(&self, value: bool) {
+        // 0.261357：播放状态变化 → 孤儿「是否需要推进」的判定缓存精确失效。
+        // 缓存有效期已拉到 500ms，唯一的真实失效事件就是这里。
+        if self.contains_flag(MovieClipFlags::PLAYING) != value {
+            crate::orphan_manager::clear_needs_cache();
+        }
         self.set_flag(MovieClipFlags::PLAYING, value);
     }
 

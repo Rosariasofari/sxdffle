@@ -434,12 +434,21 @@ thread_local! {
     static POOL_RETURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// 0.261375：全局镜像计数。
+///
+/// 池本身是 thread_local，但日志是在 **mem 监控线程**里打的 ——
+/// 直接读 TLS 永远是 0（374 的「命中0 归还0」就是这么来的，池子可能一直在工作）。
+/// 每次取用/归还顺手更新一份原子计数，日志读这份。
+static POOL_HITS_G: AtomicUsize = AtomicUsize::new(0);
+static POOL_RETURNS_G: AtomicUsize = AtomicUsize::new(0);
+static POOL_BYTES_G: AtomicUsize = AtomicUsize::new(0);
+
 /// `(命中次数, 归还次数, 池当前字节)`。
 pub fn bitmap_pool_stats() -> (usize, usize, usize) {
     (
-        POOL_HITS.with(|c| c.get()),
-        POOL_RETURNS.with(|c| c.get()),
-        POOL_BYTES.with(|c| c.get()),
+        POOL_HITS_G.load(Ordering::Relaxed),
+        POOL_RETURNS_G.load(Ordering::Relaxed),
+        POOL_BYTES_G.load(Ordering::Relaxed),
     )
 }
 
@@ -451,6 +460,8 @@ pub fn take_pooled_handle(width: u32, height: u32) -> Option<BitmapHandle> {
             let (w, h, handle) = pool.swap_remove(pos);
             POOL_BYTES.with(|c| c.set(c.get().saturating_sub((w as usize) * (h as usize) * 4)));
             POOL_HITS.with(|c| c.set(c.get() + 1));
+            POOL_HITS_G.fetch_add(1, Ordering::Relaxed);
+            POOL_BYTES_G.fetch_sub((w as usize) * (h as usize) * 4, Ordering::Relaxed);
             Some(handle)
         } else {
             None
@@ -472,6 +483,8 @@ pub fn return_pooled_handle(width: u32, height: u32, handle: BitmapHandle) {
             pool.push((width, height, handle));
             POOL_BYTES.with(|c| c.set(cur + bytes));
             POOL_RETURNS.with(|c| c.set(c.get() + 1));
+            POOL_RETURNS_G.fetch_add(1, Ordering::Relaxed);
+            POOL_BYTES_G.fetch_add(bytes, Ordering::Relaxed);
         }
     });
 }

@@ -54,6 +54,9 @@ pub struct BitmapCharacter<'gc> {
     /// 当前这条 GPU 纹理占多少字节（撤下时用来同步减账）。
     #[collect(require_static)]
     tex_bytes: std::cell::Cell<usize>,
+    /// 0.261374：当前纹理的宽高（归还复用池时要用它做键）。
+    #[collect(require_static)]
+    tex_dims: std::cell::Cell<(u32, u32)>,
     /// The bitmap class set by `SymbolClass` - this is used when we instantaite
     /// a `Bitmap` displayobject.
     avm2_class: Lock<BitmapClass<'gc>>,
@@ -66,6 +69,7 @@ impl<'gc> BitmapCharacter<'gc> {
             handle: std::cell::RefCell::new(None),
             last_used: std::cell::Cell::new(0),
             tex_bytes: std::cell::Cell::new(0),
+            tex_dims: std::cell::Cell::new((0, 0)),
             avm2_class: Lock::new(BitmapClass::NoSubclass),
         }
     }
@@ -101,6 +105,7 @@ impl<'gc> BitmapCharacter<'gc> {
         // 记账：这条纹理占多少字节。撤下时按同一个数减回去。
         let tex_bytes = decoded.data().len();
         self.tex_bytes.set(tex_bytes);
+        self.tex_dims.set((decoded.width(), decoded.height()));
         crate::bitmap::bitmap_data::note_art_texture_alloc(tex_bytes);
         let new_handle = backend.register_bitmap(decoded)?;
         *self.handle.borrow_mut() = Some(new_handle.clone());
@@ -122,8 +127,10 @@ impl<'gc> BitmapCharacter<'gc> {
             return false;
         }
         let mut g = self.handle.borrow_mut();
-        if g.is_some() {
-            *g = None;
+        if let Some(handle) = g.take() {
+            // 0.261374：撤纹理也走复用池（369/372 的 churn 大头是「撤下→再上传」）。
+            let (w, h) = self.tex_dims.get();
+            ruffle_render::pool::return_bitmap_handle(w, h, handle);
             crate::bitmap::bitmap_data::note_art_texture_free(self.tex_bytes.replace(0));
             true
         } else {
@@ -160,8 +167,10 @@ impl<'gc> BitmapCharacter<'gc> {
     /// 下次画到会重新解码上传（几毫秒）。
     pub fn release_texture(&self) -> bool {
         let mut g = self.handle.borrow_mut();
-        if g.is_some() {
-            *g = None;
+        if let Some(handle) = g.take() {
+            // 0.261374：同上，走复用池而不是直接丢弃。
+            let (w, h) = self.tex_dims.get();
+            ruffle_render::pool::return_bitmap_handle(w, h, handle);
             crate::bitmap::bitmap_data::note_art_texture_free(self.tex_bytes.replace(0));
             true
         } else {

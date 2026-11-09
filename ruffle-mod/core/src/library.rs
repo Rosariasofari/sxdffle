@@ -111,6 +111,15 @@ pub struct MovieLibrary<'gc> {
     /// 还在从那些「已 unload」的库里实例化角色。
     /// 这个时间戳让摘库多一条硬条件：**最近 N 秒还被要过角色的库不摘**。
     last_char_use: std::cell::Cell<u32>,
+    /// 0.261376：**静态位图按 character 共享解码结果**（Flash 语义）。
+    ///
+    /// 现状（`instantiate_display_object` 里）是每个实例都 `decode()` 一次 +
+    /// `Bitmap::new` 新建 BitmapData —— 同一张图被 N 个实例用到就占 N 份像素 +
+    /// N 张 GPU 纹理。374 日志：SWF 静态图 606 个/114MB 纹理，其中大量重复。
+    ///
+    /// 用普通 `HashMap` 字段（`&mut self` 就能改）；gc-arena 的 `RefCell<T>`
+    /// 要求 `T: 'static`，装不了 GC 指针，所以不能用内部可变性容器。
+    bitmap_cache: HashMap<CharacterId, crate::bitmap::bitmap_data::BitmapData<'gc>>,
 }
 
 impl<'gc> MovieLibrary<'gc> {
@@ -125,6 +134,7 @@ impl<'gc> MovieLibrary<'gc> {
             avm2_domain: None,
             released: false,
             last_char_use: std::cell::Cell::new(0),
+            bitmap_cache: HashMap::new(),
         }
     }
 
@@ -241,7 +251,7 @@ impl<'gc> MovieLibrary<'gc> {
     /// Instantiates the library item with the given character ID into a display object.
     /// The object must then be post-instantiated before being used.
     pub fn instantiate_by_id(
-        &self,
+        &mut self,
         id: CharacterId,
         mc: &Mutation<'gc>,
     ) -> Option<DisplayObject<'gc>> {
@@ -258,7 +268,7 @@ impl<'gc> MovieLibrary<'gc> {
     /// Instantiates the library item with the given export name into a display object.
     /// The object must then be post-instantiated before being used.
     pub fn instantiate_by_export_name(
-        &self,
+        &mut self,
         export_name: &WStr,
         mc: &Mutation<'gc>,
     ) -> Option<DisplayObject<'gc>> {
@@ -273,7 +283,7 @@ impl<'gc> MovieLibrary<'gc> {
     /// Instantiates the given character into a display object.
     /// The object must then be post-instantiated before being used.
     fn instantiate_display_object(
-        &self,
+        &mut self,
         id: CharacterId,
         character: Character<'gc>,
         mc: &Mutation<'gc>,
@@ -281,17 +291,35 @@ impl<'gc> MovieLibrary<'gc> {
         match character {
             Character::Bitmap(bitmap) => {
                 let avm2_class = bitmap.avm2_class();
-                let bitmap = bitmap.compressed().decode().unwrap();
-                let bitmap = Bitmap::new(mc, id, bitmap, self.swf);
-                // 0.261210：**兜底登记来源**（幂等 —— 已登记过的会在 set_source 里直接返回）。
+                // 0.261376：**同一 character 只解码一次，实例共享同一份 BitmapData**。
                 //
-                // 日志显示 `可重建位图 1 个`，而 `纹理归属 · SWF静态图 865 个` ——
-                // 说明静态图的「蓝本→解码物」链条在某个环节断了。
-                // 这里补一次登记，同时计数，下次日志就能分清是：
-                //   · 根本没走这条路（BITMAP_INSTANCED 很小）
-                //   · 走了但 set_source 没生效（调用次数正常、登记数仍为 1）
-                crate::bitmap::bitmap_data::note_bitmap_instantiated();
-                bitmap.bitmap_data().set_source(mc, self.swf, id);
+                // 只有「没有 AVM2 类」的位图才共享：带 SymbolClass 的位图会走 AVM2 构造，
+                // 脚本能通过 `Bitmap.bitmapData` 改像素，共享会破坏语义。
+                let shareable = matches!(
+                    avm2_class,
+                    crate::display_object::BitmapClass::NoSubclass
+                );
+                let cached = if shareable {
+                    self.bitmap_cache.get(&id).copied()
+                } else {
+                    None
+                };
+                let (bitmap_data, is_new) = match cached {
+                    Some(bd) => (bd, false),
+                    None => {
+                        let decoded = bitmap.compressed().decode().unwrap();
+                        let fresh = Bitmap::new(mc, id, decoded, self.swf);
+                        (fresh.bitmap_data(), true)
+                    }
+                };
+                if is_new {
+                    crate::bitmap::bitmap_data::note_bitmap_instantiated();
+                    bitmap_data.set_source(mc, self.swf, id);
+                    if shareable {
+                        self.bitmap_cache.insert(id, bitmap_data);
+                    }
+                }
+                let bitmap = Bitmap::new_with_bitmap_data(mc, id, bitmap_data, true, self.swf);
                 bitmap.set_avm2_bitmapdata_class(mc, avm2_class);
                 Some(bitmap.instantiate(mc).into())
             }
@@ -390,6 +418,9 @@ impl<'gc> MovieLibrary<'gc> {
         self.released = true;
         let n = self.characters.len();
         self.characters.clear();
+        // 0.261376：摘库时同步丢弃共享解码缓存，否则像素跟着库常驻。
+        self.bitmap_cache.clear();
+        self.bitmap_cache.shrink_to_fit();
         self.characters.shrink_to_fit();
         self.export_characters = Avm1PropertyMap::new();
         self.imported_assets.clear();

@@ -229,6 +229,7 @@ impl WgpuRenderBackend<crate::target::TextureTarget> {
 impl<T: RenderTarget> WgpuRenderBackend<T> {
     pub fn new(descriptors: Arc<Descriptors>, target: T) -> Result<Self, Error> {
         install_texture_pool_hook();
+        install_nonfatal_error_handler(&descriptors.device);
         if target.width() > descriptors.limits.max_texture_dimension_2d
             || target.height() > descriptors.limits.max_texture_dimension_2d
         {
@@ -446,6 +447,22 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
 }
 
 /// 0.261372：注册「归还位图纹理到复用池」给 core。
+/// 0.261381：**把 wgpu 校验错误从「致命」降级为「记录 + 丢弃这一帧」**。
+///
+/// 377/380 在高压场景触发了同一类错误：
+///   Attempted to use Texture ... conflicting usages.
+///   Current usage TextureUses(RESOURCE) and new usage TextureUses(COLOR_TARGET)
+/// wgpu 默认把未捕获错误当 fatal（日志原话 Handling wgpu errors as fatal by default）
+/// → 渲染线程 panic → 整个引擎被隔离关停。
+///
+/// 这类冲突只影响「那一张纹理/那一帧」的画面，不该让整个 App 陪葬。
+/// 这里注册 handler：记录错误后继续跑，画面最多丢一帧或贴图异常。
+fn install_nonfatal_error_handler(device: &wgpu::Device) {
+    device.on_uncaptured_error(std::sync::Arc::new(|err| {
+        eprintln!("SXDffle wgpu 错误（非致命，已跳过）: {err}");
+    }));
+}
+
 fn install_texture_pool_hook() {
     crate::set_pool_thread(std::thread::current().id());
     ruffle_render::pool::set_return_fn(|w, h, handle| {
@@ -736,11 +753,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         };
 
         let texture_label = create_debug_label!("Bitmap");
-        // 0.261379：**上传路径也走复用池**（AS3 BitmapData 首传 / 静态图重传的主要落点）。
+        // 0.261381：**撤回上传路径的复用**（0.261379）。
         //
-        // 纹理会被整张覆盖，所以不需要清屏；同尺寸直接复用池里的 handle，
-        // 避免走驱动 create_texture（369 证明驱动会滞留已销毁的显存）。
-        let pooled = crate::take_pooled_handle(extent.width, extent.height);
+        // 380 在高压下仍触发 wgpu 冲突（同一纹理既作 RESOURCE 又作 COLOR_TARGET）。
+        // 上传路径复用最可疑：同一张 GL 纹理会先后绑定到不同的 BitmapData，
+        // 旧的绑定/绘制命令还引用着它，新角色却把它当渲染目标。
+        // 先回退到「每次新建」，把稳定性拿回来；池子只保留在离屏缓存路径。
+        let pooled: Option<BitmapHandle> = None;
         let texture = match &pooled {
             Some(handle) => crate::as_texture(handle).texture.clone(),
             None => self.descriptors.device.create_texture(&wgpu::TextureDescriptor {

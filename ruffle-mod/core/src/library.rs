@@ -291,35 +291,18 @@ impl<'gc> MovieLibrary<'gc> {
         match character {
             Character::Bitmap(bitmap) => {
                 let avm2_class = bitmap.avm2_class();
-                // 0.261376：**同一 character 只解码一次，实例共享同一份 BitmapData**。
+                // 0.261380：**撤回「每 character 共享解码」**（0.261376 引入）。
                 //
-                // 只有「没有 AVM2 类」的位图才共享：带 SymbolClass 的位图会走 AVM2 构造，
-                // 脚本能通过 `Bitmap.bitmapData` 改像素，共享会破坏语义。
-                let shareable = matches!(
-                    avm2_class,
-                    crate::display_object::BitmapClass::NoSubclass
-                );
-                let cached = if shareable {
-                    self.bitmap_cache.get(&id).copied()
-                } else {
-                    None
-                };
-                let (bitmap_data, is_new) = match cached {
-                    Some(bd) => (bd, false),
-                    None => {
-                        let decoded = bitmap.compressed().decode().unwrap();
-                        let fresh = Bitmap::new(mc, id, decoded, self.swf);
-                        (fresh.bitmap_data(), true)
-                    }
-                };
-                if is_new {
-                    crate::bitmap::bitmap_data::note_bitmap_instantiated();
-                    bitmap_data.set_source(mc, self.swf, id);
-                    if shareable {
-                        self.bitmap_cache.insert(id, bitmap_data);
-                    }
-                }
-                let bitmap = Bitmap::new_with_bitmap_data(mc, id, bitmap_data, true, self.swf);
+                // 377 崩溃现场（wgpu 校验错误）：
+                //   Texture with '' label ... conflicting usages:
+                //   Current usage RESOURCE and new usage COLOR_TARGET
+                // 共享后同一张纹理既作为采样源、又作为渲染目标出现在同一 pass 里，
+                // wgpu 把这类校验错误当致命错误 → 渲染线程 panic。
+                // 共享带来的内存收益（静态图 410→254 个）远小于稳定性代价，先撤回。
+                let decoded = bitmap.compressed().decode().unwrap();
+                let bitmap = Bitmap::new(mc, id, decoded, self.swf);
+                crate::bitmap::bitmap_data::note_bitmap_instantiated();
+                bitmap.bitmap_data().set_source(mc, self.swf, id);
                 bitmap.set_avm2_bitmapdata_class(mc, avm2_class);
                 Some(bitmap.instantiate(mc).into())
             }

@@ -736,10 +736,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         };
 
         let texture_label = create_debug_label!("Bitmap");
-        let texture = self
-            .descriptors
-            .device
-            .create_texture(&wgpu::TextureDescriptor {
+        // 0.261379：**上传路径也走复用池**（AS3 BitmapData 首传 / 静态图重传的主要落点）。
+        //
+        // 纹理会被整张覆盖，所以不需要清屏；同尺寸直接复用池里的 handle，
+        // 避免走驱动 create_texture（369 证明驱动会滞留已销毁的显存）。
+        let pooled = crate::take_pooled_handle(extent.width, extent.height);
+        let texture = match &pooled {
+            Some(handle) => crate::as_texture(handle).texture.clone(),
+            None => self.descriptors.device.create_texture(&wgpu::TextureDescriptor {
                 label: texture_label.as_deref(),
                 size: extent,
                 mip_level_count: 1,
@@ -754,7 +758,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     | wgpu::TextureUsages::COPY_DST
                     | wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::COPY_SRC,
-            });
+            }),
+        };
 
         self.descriptors.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -775,6 +780,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         let gpu_bytes = (extent.width as usize) * (extent.height as usize) * 4;
         crate::note_texture_alloc(gpu_bytes);
         crate::note_texture_size(extent.width.max(extent.height));
+        // 0.261379：池子命中就直接返回原 handle（像素已写进去，尺寸一致）。
+        if let Some(handle) = pooled {
+            return Ok(handle);
+        }
         let handle = BitmapHandle(Arc::new(Texture {
             texture,
             repeating_linear: Default::default(),

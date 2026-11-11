@@ -924,6 +924,33 @@ impl<'gc> Library<'gc> {
         }
         (freed, left)
     }
+    /// 0.261377：**撤下从未被绘制过的静态图纹理**。
+    ///
+    /// 376 日志：GPU 存活 4,314 张纹理里 **2,981 张从未被画过**（69%）。
+    /// 这些是「解码并上传了，但一次都没进画面」的纹理 —— 完全不产生渲染收益，
+    /// 却占着显存。原来的淘汰只看「闲置 ≥5 秒」，对它们反而要等。
+    ///
+    /// 安全性：`compressed` 还在，下次真画到时重新解码上传。
+    pub fn release_never_drawn_textures(&self) -> (usize, usize) {
+        let mut freed = 0usize;
+        let mut left = 0usize;
+        for lib in self.movie_libraries.0.values() {
+            for c in lib.characters.values() {
+                if let Character::Bitmap(b) = c {
+                    let Some(handle) = b.peek_texture() else {
+                        continue;
+                    };
+                    if ruffle_render::pool::handle_used(&handle) {
+                        left += 1;
+                    } else if b.release_texture() {
+                        freed += 1;
+                    }
+                }
+            }
+        }
+        (freed, left)
+    }
+
     /// SXDffle 0.261222：**撤下「整部电影已冷」的静态图纹理**。
     ///
     /// 与 `release_stale_textures` 的区别：那条按「每张图各自的 idle」判，

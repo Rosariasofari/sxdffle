@@ -638,3 +638,12 @@ impl Texture {
         })
     }
 }
+
+/// 0.261377：这张位图纹理是否至少被绘制过一次（用于优先撤「从未画」的纹理）。
+pub fn handle_used(handle: &BitmapHandle) -> bool {
+    let any: &dyn std::any::Any = &*handle.0;
+    match any.downcast_ref::<Texture>() {
+        Some(tex) => tex.used.get(),
+        None => true,
+    }
+}

@@ -152,6 +152,11 @@ impl<'gc> BitmapCharacter<'gc> {
         self.last_used.get()
     }
 
+    /// 0.261377：借出当前纹理句柄（不标记使用）。
+    pub fn peek_texture(&self) -> Option<BitmapHandle> {
+        self.handle.borrow().clone()
+    }
+
     /// 当前是否持有 GPU 纹理。
     pub fn has_texture(&self) -> bool {
         self.handle.borrow().is_some()

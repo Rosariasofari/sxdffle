@@ -4523,6 +4523,22 @@ fn render_thread(
                             }
                         }
                     }
+                    // 0.261377：**撤下从未被画过的静态图纹理**（376：存活 4,314 张里 2,981 张如此）。
+                    if advancing && !load_bursting {
+                        let r = player.try_lock().ok().map(|mut p| p.release_never_drawn_textures());
+                        if let Some((nn, nleft)) = r {
+                            if nn > 0 {
+                                let (after, _) = ruffle_render_wgpu::texture_gpu_stats();
+                                log::info!(
+                                    "SXDffle embed: 撤下未绘制纹理 {} 张（仍持有 {} 张）· GPU 纹理 {}MB → {}MB",
+                                    nn,
+                                    nleft,
+                                    cur_tex / (1024 * 1024),
+                                    after / (1024 * 1024)
+                                );
+                            }
+                        }
+                    }
                     if floor > 0 && cur_tex >= floor && advancing {
                         // 这里在监控线程里：拿不到锁就跳过，不能阻塞渲染。
                         let released = player

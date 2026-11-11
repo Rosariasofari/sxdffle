@@ -451,6 +451,7 @@ fn install_texture_pool_hook() {
     ruffle_render::pool::set_return_fn(|w, h, handle| {
         crate::return_pooled_handle(w, h, handle);
     });
+    ruffle_render::pool::set_used_fn(crate::handle_used);
 }
 
 impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {

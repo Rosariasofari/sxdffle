@@ -24,3 +24,22 @@ pub fn return_bitmap_handle(width: u32, height: u32, handle: BitmapHandle) {
         None => drop(handle),
     }
 }
+type UsedFn = fn(&BitmapHandle) -> bool;
+
+static USED_FN: std::sync::Mutex<Option<UsedFn>> = std::sync::Mutex::new(None);
+
+/// 由渲染后端注册「这张纹理是否曾被绘制过」。未注册时一律返回 true（保守）。
+pub fn set_used_fn(f: UsedFn) {
+    if let Ok(mut guard) = USED_FN.lock() {
+        *guard = Some(f);
+    }
+}
+
+/// 这张纹理是否至少被绘制过一次。
+pub fn handle_used(handle: &BitmapHandle) -> bool {
+    let f = USED_FN.lock().ok().and_then(|g| *g);
+    match f {
+        Some(func) => func(handle),
+        None => true,
+    }
+}

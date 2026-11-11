@@ -73,6 +73,12 @@ impl TexturePool {
                 None
             };
             let pool = BufferPool::new(Box::new(move |descriptors, _description| {
+                crate::note_pool_texture_alloc(
+                    (size.width as usize)
+                        * (size.height as usize)
+                        * 4
+                        * (sample_count.max(1) as usize),
+                );
                 let texture = descriptors.device.create_texture(&wgpu::TextureDescriptor {
                     label: label.as_deref(),
                     size,

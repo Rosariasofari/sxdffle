@@ -581,7 +581,7 @@ fn ensure_mem_monitor() {
                             .map(|(name, m)| format!("{}={}MB", name, m))
                             .collect();
                         log::warn!(
-                            "SXDffle mem: RSS {}MB · raw 落盘 {} 份/{}MB映射（本轮再丢 {} 份）· GPU 账本 位图 {}MB / 静态 {}MB / 网格 {}MB · 纹理累计删除 {} 张 · 纹理池 命中{} 归还{} / {}MB · 映射 TOP {}",
+                            "SXDffle mem: RSS {}MB · raw 落盘 {} 份/{}MB映射（本轮再丢 {} 份）· GPU 账本 位图 {}MB / 静态 {}MB / 网格 {}MB · 纹理累计删除 {} 张 · 纹理池 命中{} 归还{} / {}MB · 辅助 GPU 离屏建{}MB/{}张 · 映射 TOP {}",
                             mb,
                             f_n,
                             f_b / (1024 * 1024),
@@ -621,6 +621,16 @@ fn ensure_mem_monitor() {
                                 let (_hits, _returns, bytes) =
                                     ruffle_render_wgpu::bitmap_pool_stats();
                                 bytes / (1024 * 1024)
+                            },
+                            // 0.261378：位图之外的 GPU 创建量（判断那 1GB 缺口是持有还是 churn）。
+                            {
+                                let (bytes, _n, _bb, _bn) =
+                                    ruffle_render_wgpu::gpu_aux_alloc_stats();
+                                bytes / (1024 * 1024)
+                            },
+                            {
+                                let (_b, n, _bb, _bn) = ruffle_render_wgpu::gpu_aux_alloc_stats();
+                                n
                             },
                             line.join(" · ")
                         );

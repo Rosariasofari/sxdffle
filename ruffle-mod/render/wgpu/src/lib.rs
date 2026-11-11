@@ -489,6 +489,43 @@ pub fn return_pooled_handle(width: u32, height: u32, handle: BitmapHandle) {
     });
 }
 
+
+// =======================================================================
+// 0.261378：**GPU 非位图分配的累计计量**。
+//
+// 377 日志：kgsl 1,384MB，而位图账本只有 316+44MB —— 缺约 1GB 不明。
+// 位图之外的 GPU 消费者只有三类：离屏纹理池（渲染目标）、顶点/索引缓冲、
+// 以及 wgpu 内部的 staging。这里先把前两类的**累计创建量**记下来，
+// 下一份日志就能判断那 1GB 是「持有」还是「churn」。
+// =======================================================================
+static POOL_TEX_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static POOL_TEX_ALLOC_N: AtomicUsize = AtomicUsize::new(0);
+static GPU_BUF_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static GPU_BUF_ALLOC_N: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn note_pool_texture_alloc(bytes: usize) {
+    if bytes > 0 {
+        POOL_TEX_ALLOC_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        POOL_TEX_ALLOC_N.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn note_gpu_buffer_alloc(bytes: usize) {
+    if bytes > 0 {
+        GPU_BUF_ALLOC_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        GPU_BUF_ALLOC_N.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `(离屏纹理累计字节, 张数, 缓冲累计字节, 个)`。
+pub fn gpu_aux_alloc_stats() -> (usize, usize, usize, usize) {
+    (
+        POOL_TEX_ALLOC_BYTES.load(Ordering::Relaxed),
+        POOL_TEX_ALLOC_N.load(Ordering::Relaxed),
+        GPU_BUF_ALLOC_BYTES.load(Ordering::Relaxed),
+        GPU_BUF_ALLOC_N.load(Ordering::Relaxed),
+    )
+}
 pub fn texture_gpu_stats() -> (usize, usize) {
     (
         GPU_TEX_BYTES.load(Ordering::Relaxed),

@@ -79,6 +79,7 @@ impl TexturePool {
                         * 4
                         * (sample_count.max(1) as usize),
                 );
+                crate::note_offscreen_size_pub(size.width, size.height, sample_count);
                 let texture = descriptors.device.create_texture(&wgpu::TextureDescriptor {
                     label: label.as_deref(),
                     size,

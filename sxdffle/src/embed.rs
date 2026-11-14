@@ -634,6 +634,20 @@ fn ensure_mem_monitor() {
                             },
                             line.join(" · ")
                         );
+                        // 0.261382：离屏纹理尺寸 TOP5（判断 12GB churn 是「尺寸各异」还是「同尺寸反复建」）。
+                        {
+                            let (distinct, top) = ruffle_render_wgpu::offscreen_size_hist();
+                            if !top.is_empty() {
+                                let list = top
+                                    .iter()
+                                    .map(|(w, h, n, mb)| format!("{w}x{h}×{n}张/{mb}MB"))
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
+                                log::info!(
+                                    "SXDffle embed: 离屏尺寸 去重{distinct} 种 · TOP5 {list}"
+                                );
+                            }
+                        }
                     }
                 }
             });

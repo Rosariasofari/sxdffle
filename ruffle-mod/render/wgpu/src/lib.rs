@@ -503,6 +503,42 @@ static POOL_TEX_ALLOC_N: AtomicUsize = AtomicUsize::new(0);
 static GPU_BUF_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
 static GPU_BUF_ALLOC_N: AtomicUsize = AtomicUsize::new(0);
 
+
+/// 0.261382：**离屏纹理尺寸直方图**。
+///
+/// 381 日志：29 分钟里离屏纹理累计创建 **36,771 张 / 12.3GB**（战斗时约 1GB/分钟），
+/// 这是当前最大的 GPU churn 源，但不知道是「尺寸各不相同导致池命中不了」，
+/// 还是「同一尺寸反复建」 —— 两者修法完全不同。
+static OFFSCREEN_SIZE_HIST: std::sync::Mutex<Vec<((u32, u32), usize, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn note_offscreen_size_pub(w: u32, h: u32, sample_count: u32) {
+    let bytes = (w as usize) * (h as usize) * 4 * (sample_count.max(1) as usize);
+    note_offscreen_size(w, h, bytes);
+}
+
+fn note_offscreen_size(w: u32, h: u32, bytes: usize) {
+    if let Ok(mut v) = OFFSCREEN_SIZE_HIST.lock() {
+        if let Some(e) = v.iter_mut().find(|(k, _, _)| *k == (w, h)) {
+            e.1 += 1;
+            e.2 += bytes;
+        } else if v.len() < 512 {
+            v.push(((w, h), 1, bytes));
+        }
+    }
+}
+
+/// `(去重尺寸数, 前 5 大尺寸 (宽,高,张数,MB))`。
+pub fn offscreen_size_hist() -> (usize, Vec<(u32, u32, usize, usize)>) {
+    let v = OFFSCREEN_SIZE_HIST.lock().map(|g| g.clone()).unwrap_or_default();
+    let mut top: Vec<(u32, u32, usize, usize)> = v
+        .iter()
+        .map(|((w, h), n, b)| (*w, *h, *n, b / (1024 * 1024)))
+        .collect();
+    top.sort_by(|a, b| b.3.cmp(&a.3));
+    top.truncate(5);
+    (v.len(), top)
+}
 pub(crate) fn note_pool_texture_alloc(bytes: usize) {
     if bytes > 0 {
         POOL_TEX_ALLOC_BYTES.fetch_add(bytes, Ordering::Relaxed);

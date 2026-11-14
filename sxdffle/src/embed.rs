@@ -300,6 +300,43 @@ fn rss_mb() -> u64 {
 ///      1.6GB 进程大约 5~20ms，只在 15 秒采样时调用，可以接受。
 /// 返回 `(匿名 MB, 文件 MB)`；取不到就返回 `None`。
 fn rss_anon_file_mb() -> Option<(u64, u64)> {
+    // 0.261384：**改用逐映射分类**。
+    //
+    // 383 实测：idle 日志写「匿名 137MB · 文件 1,521MB」，
+    // 而同一时刻的 `内存映射 TOP` 显示 `[anon:mimalloc]=1,102MB` —— 两者矛盾。
+    // 原因：`smaps_rollup` 的 `RssAnon` **不含** MAP_SHARED|MAP_ANONYMOUS 的段
+    // （那部分在 RssShmem 里），而 mimalloc 的 arena 正是这种映射。
+    // 于是 1.1GB 被错记成「文件页（可丢弃）」，把优化方向带偏了一整轮。
+    //
+    // 现在按映射逐个判：
+    //   · 真磁盘文件（以 '/' 开头，且不是 /dev/ 与 /memfd:）→ 文件页
+    //   · 其余（空名、[anon:...]、[heap]、/dev/kgsl-3d0、/memfd:）→ 匿名/不可丢弃
+    let text = std::fs::read_to_string("/proc/self/smaps").ok()?;
+    let mut anon_kb = 0u64;
+    let mut file_kb = 0u64;
+    let mut cur_is_file = false;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let is_header = fields.len() >= 3 && {
+            let range = fields[0];
+            let perms = fields[1];
+            range.contains('-')
+                && range.split('-').next().map(|a| a.len() >= 8 && a.chars().all(|c| c.is_ascii_hexdigit())).unwrap_or(false)
+                && perms.len() == 4
+                && perms.chars().all(|c| "rwxps-".contains(c))
+        };
+        if is_header {
+            let path = fields.get(5).copied().unwrap_or("");
+            cur_is_file = path.starts_with('/') && !path.starts_with("/dev/") && !path.starts_with("/memfd:");
+        } else if let Some(rest) = line.strip_prefix("Rss:") {
+            let kb: u64 = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if cur_is_file { file_kb += kb } else { anon_kb += kb }
+        }
+    }
+    if anon_kb == 0 && file_kb == 0 { return None; }
+    return Some((anon_kb / 1024, file_kb / 1024));
+
+    #[allow(unreachable_code)]
     if let Ok(s) = std::fs::read_to_string("/proc/self/smaps_rollup") {
         let mut anon = None;
         let mut file = None;
@@ -817,6 +854,94 @@ unsafe extern "C" fn blk_visitor(
     BLK_BYTES[b].fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
     BLK_COUNT[b].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     true
+}
+
+/// 0.261384：**mimalloc 自己的统计（JSON）**。
+///
+/// 383 的 idle 数据：RSS 1.5GB，其中 `[anon:mimalloc]=1,102MB`（映射 TOP 实测），
+/// 而引擎自报「匿名 137MB」是错的（已在本版修正分类）。
+/// 那么这 1.1GB 里有多少是活块、多少是分配器保留的空页？
+/// `mi_stats_get_json` 直接给出：normal/large/huge 的 allocated/free/reserved，
+/// 以及 pages（空闲页）、segments 计数 —— 这是后面能不能压到 600MB 的判据。
+fn log_mi_stats_json() {
+    let mut buf = vec![0u8; 8192];
+    let ptr = unsafe {
+        libmimalloc_sys::mi_stats_get_json(
+            buf.len(),
+            buf.as_mut_ptr() as *mut core::ffi::c_char,
+        )
+    };
+    if ptr.is_null() {
+        log::warn!("SXDffle embed: mi_stats_get_json 返回空");
+        return;
+    }
+    let s = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    // 0.261385：**整段输出**。
+    //
+    // 384 只截了 normal/large/huge/pages/segments 五段，结果日志里只有
+    // pages/reserved/committed 出现过 —— 说明 v3 的 JSON 键名与 v2 不同，
+    // 而「活块占多少」恰恰在没截到的那一段里。
+    // 这里改成把前 2600 字节原样打出（JSON 是单行的，logcat 一行够放），
+    // 一次就能看清全部字段。
+    let flat = s.replace('\n', " ");
+    let end = flat.len().min(2600);
+    log::info!("SXDffle embed: mimalloc JSON {}", &flat[..end]);
+}
+
+/// 0.261387：**按名字统计本进程线程**。
+///
+/// 385 的 mimalloc 统计：`theaps total=285 / peak=10 / current=6` —— 96 秒里创建了 285 个线程堆，
+/// 也就是有 285 个短命线程在分配内存。每个线程堆退出时留下的页会进「废弃链表」，
+/// 实测 `mi_collect(true)` 收不回来（386 探针：6,114 → 6,114），这正是 idle 里那 ~390MB。
+///
+/// 要减少它，先得知道是谁在创建线程。`/proc/self/task/*/comm` 给出线程名，
+/// 采样一次就能看到常驻线程都是谁；短命线程若恰好被采到也会露出名字。
+fn log_thread_names() {
+    use std::collections::HashMap;
+    let mut names: HashMap<String, usize> = HashMap::new();
+    let mut total = 0usize;
+    if let Ok(rd) = std::fs::read_dir("/proc/self/task") {
+        for ent in rd.flatten() {
+            total += 1;
+            let comm = ent.path().join("comm");
+            let name = std::fs::read_to_string(comm)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "?".into());
+            *names.entry(name).or_insert(0) += 1;
+        }
+    }
+    let mut v: Vec<(String, usize)> = names.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    let list = v
+        .iter()
+        .take(12)
+        .map(|(n, c)| format!("{n}×{c}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    log::info!("SXDffle embed: 线程 {} 个 · {}", total, list);
+}
+
+/// 0.261386：从 mimalloc 统计 JSON 里取出 `pages_abandoned.current`（64KiB 页数）。
+///
+/// 385 实测 idle：pages_abandoned.current = 6,584 → **411MB 属于「已废弃但没归还」的页**；
+/// 而每次 `mi_collect(true)` 都「削 0MB」——说明这些页在全局废弃链表里，
+/// 需要显式触发回收/或根本不参与 collect。先把这个数字打出来，再看回收前后变化。
+fn mi_abandoned_pages() -> Option<u64> {
+    let mut buf = vec![0u8; 8192];
+    let ptr = unsafe {
+        libmimalloc_sys::mi_stats_get_json(buf.len(), buf.as_mut_ptr() as *mut core::ffi::c_char)
+    };
+    if ptr.is_null() { return None; }
+    let s = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    let key = "\"pages_abandoned\"";
+    let pos = s.find(key)?;
+    let rest = &s[pos + key.len()..];
+    let cur = rest.find("\"current\"")?;
+    let after = &rest[cur + 9..];
+    let colon = after.find(':')?;
+    let tail = after[colon + 1..].trim_start();
+    let num: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    num.parse().ok()
 }
 
 /// 遍历渲染线程的 mimalloc 堆，按块大小分桶打印。
@@ -4983,6 +5108,38 @@ fn render_thread(
                     gc_pump_batches
                 );
                 // 0.261360: dump frame-time percentiles every 15s (same cadence as RSS).
+                // 0.261384：每 4 次（约 60 秒）打一次 mimalloc 统计 JSON，
+                // 判定 idle 1.1GB 里「活块 / 保留空页」各占多少。
+                {
+                    static MI_TICK: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let n = MI_TICK.fetch_add(1, Ordering::Relaxed);
+                    if n % 4 == 0 {
+                        log_mi_stats_json();
+                        // 0.261386：**验证废弃页能否被 collect 回收**。
+                        //
+                        // 385 的 idle 数据：pages_abandoned.current = 6,584（411MB），
+                        // 而周期性「内存归还」走的是 malloc_trim/mallopt（scudo 的路径），
+                        // 对 mimalloc 完全无效，日志里每次都是「削 0MB」。
+                        // 这里在渲染线程上显式 mi_collect(true) 一次，前后对比废弃页数：
+                        //   · 明显下降 → 之前只是没触发回收，加进闲置节拍即可
+                        //   · 不变      → 这些页在 mimalloc 的全局废弃链表里不参与 collect，
+                        //                 只能从「减少线程创建」入手
+                        log_thread_names();
+                        let ab_before = mi_abandoned_pages().unwrap_or(0);
+                        let rss_before = rss_mb();
+                        unsafe { libmimalloc_sys::mi_collect(true) };
+                        let ab_after = mi_abandoned_pages().unwrap_or(0);
+                        log::info!(
+                            "SXDffle embed: 废弃页回收 RSS {}MB → {}MB · 废弃页 {} → {}（{}×64KiB）",
+                            rss_before,
+                            rss_mb(),
+                            ab_before,
+                            ab_after,
+                            ab_after
+                        );
+                    }
+                }
                 {
                     let mut hist = [0u64; 256];
                     let mut total = 0u64;

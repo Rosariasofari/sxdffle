@@ -95,13 +95,24 @@ fn slab_hook(enter: bool) {
 /// 全局开关会把**同一时刻别的线程**的分配也标成 slab（战报期间 SWF
 /// 正在另一线程解压 36MB，被误标就毁了整张归因表）。
 pub fn install_slab_hook() {
-    use std::sync::atomic::Ordering;
-    let _ = gc_arena::SLAB_HOOK.compare_exchange(
-        0,
-        slab_hook as usize,
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    );
+    // 0.261389：`gc_arena::SLAB_HOOK` 只存在于**工作区 patch 过的 gc-arena 分叉**里。
+    // 单独在 host 上构建 `ruffle_common` 时会解析到上游 gc-arena（没有这个钩子），
+    // 整个 crate 就编译失败 —— 这也是 host 单测一直跑不起来的原因之一。
+    // 按 Android 门控：设备上的归因行为完全不变，host 上退化为不安装钩子。
+    #[cfg(target_os = "android")]
+    {
+        use std::sync::atomic::Ordering;
+        let _ = gc_arena::SLAB_HOOK.compare_exchange(
+            0,
+            slab_hook as usize,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = slab_hook as usize;
+    }
 }
 
 #[inline]

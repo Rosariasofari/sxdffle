@@ -728,7 +728,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         crate::note_render_phase(1, t_record.elapsed().as_micros() as u64);
         self.active_frame
             .submit_for_target(&self.descriptors, &self.target, frame_output);
-        self.offscreen_texture_pool = TexturePool::new();
+        // 0.261383：**不再每帧重建离屏纹理池**。
+        //
+        // 382 日志（离屏尺寸直方图）给出的证据：
+        //   离屏尺寸 去重 84 种 · 349x240 一种就建了 3,116 张 / 2,489MB
+        //   → 不是尺寸各异导致池失效，而是这里每帧 `TexturePool::new()` 把池清空，
+        //     下一帧所有渲染目标只能重新创建。
+        // 每帧重建让 `trim(240)` 的闲置回收完全失效，也是 kgsl 单调上涨的源头之一。
+        // 现在池跨帧存活，由每帧的 `trim(240)` 负责回收闲置桶。
         self.profiler
             .end_frame()
             .expect("Frame should end successfully");

@@ -28,7 +28,35 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use memmap2::{Mmap, MmapMut, UncheckedAdvice};
+use memmap2::{Mmap, MmapMut};
+// 0.261389：`UncheckedAdvice` / `unchecked_advise*` 只在 unix 上存在。
+// 之前这里无条件引用，导致 `ruffle_common` 在 Windows host 上**根本编译不了**，
+// 也就没法在本地跑单测（green gate 里的 host 测试缺口就是它造成的）。
+// android 属于 unix，设备行为完全不变；非 unix 走空实现。
+#[cfg(unix)]
+use memmap2::UncheckedAdvice;
+
+/// 丢弃一段文件映射的页缓存（`MADV_DONTNEED`）；非 unix 平台上是空操作。
+#[inline]
+fn advise_dontneed(map: &Mmap) {
+    #[cfg(unix)]
+    unsafe {
+        let _ = map.unchecked_advise(UncheckedAdvice::DontNeed);
+    }
+    #[cfg(not(unix))]
+    let _ = map;
+}
+
+/// 区间版本；非 unix 平台上是空操作。
+#[inline]
+fn advise_dontneed_range(m: &MmapMut, start: usize, len: usize) {
+    #[cfg(unix)]
+    unsafe {
+        let _ = m.unchecked_advise_range(UncheckedAdvice::DontNeed, start, len);
+    }
+    #[cfg(not(unix))]
+    let _ = (m, start, len);
+}
 use swf::read::{SwfBodyDecoder, SwfRaw};
 use swf::HeaderExt;
 
@@ -149,9 +177,7 @@ fn persist_raw(raw: &SwfRaw) -> Option<Arc<RawFile>> {
     //
     // 代价：第一次重放要读闪存（1.3MB 约几毫秒）。实测 `重放 0 次`，
     // 说明这条路径几乎不发生。
-    unsafe {
-        let _ = file.map.unchecked_advise(UncheckedAdvice::DontNeed);
-    }
+    advise_dontneed(&file.map);
     if let Ok(mut v) = RAW_FILES.lock() {
         v.retain(|w| w.strong_count() > 0);
         v.push(Arc::downgrade(&file));
@@ -454,9 +480,7 @@ impl SwfStore {
                 if len > 0 && let Region::Mapped(m) = &self.region {
                     // SAFETY: 区间落在映射内且已页对齐；逐出之后 `filled` 退回
                     // `keep`，在重新解压填回之前不会再读这段旧内容。
-                    unsafe {
-                        let _ = m.unchecked_advise_range(UncheckedAdvice::DontNeed, start, len);
-                    }
+                    advise_dontneed_range(m, start, len);
                 }
             }
         }
@@ -694,9 +718,7 @@ pub fn repurge_raw() -> (usize, usize) {
     v.retain(|w| match w.upgrade() {
         Some(f) => {
             // SAFETY: 映射只读、长度固定，丢弃后下次访问由内核重新调页。
-            unsafe {
-                let _ = f.map.unchecked_advise(UncheckedAdvice::DontNeed);
-            }
+            advise_dontneed(&f.map);
             n += 1;
             bytes += f.map.len();
             true

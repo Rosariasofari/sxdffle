@@ -1519,6 +1519,20 @@ class BrowserActivity : AppCompatActivity() {
         fill: Boolean = false
     ): Boolean {
         val content = findViewById<View>(R.id.contentArea)
+        // 0.261388：**同一游戏重复上报时不要重建会话**。
+        //
+        // 387 日志：一次加载里 `会话已创建`/`会话已销毁` 反复出现（9 次），
+        // 每重建一次就新起一个 sxdffle-embed 线程 + 新的 mimalloc 线程堆；
+        // 线程堆退出后页进入 mimalloc 废弃链表，mi_collect(true) 收不回来
+        // （386 探针：废弃页 6,955 一动不动），idle 里常驻 ~435MB。
+        // 注入脚本每次 rescan 都会重新上报同一个 Flash，这里按 (swf, page) 去重。
+        if (embedView != null && embedSwfUrl == swfUrl && embedPageUrl == pageUrl) {
+            embedDupReports += 1
+            if (embedDupReports <= 3 || embedDupReports % 50 == 0) {
+                logToFile("内嵌重复上报，忽略重建（第 $embedDupReports 次）swf=$swfUrl")
+            }
+            return true
+        }
         val container = findViewById<FrameLayout>(R.id.flashContainer)
 
         val maxW = if (content.width > 0) content.width else resources.displayMetrics.widthPixels
@@ -1642,7 +1656,10 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     /** 停止内嵌播放并清空容器 */
+    private var embedDupReports = 0
+
     private fun closeEmbedded() {
+        embedDupReports = 0
         embedView?.shutdown()
         embedView = null
         embedFromFrame = false

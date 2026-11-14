@@ -1,0 +1,40 @@
+[package]
+name = "sxdffle-host-tests"
+version = "0.1.0"
+edition = "2021"
+
+# 0.261389：**host 侧回归测试入口**。
+#
+# 之前 `ruffle_common` 在 Windows host 上编译不了（`memmap2::UncheckedAdvice`
+# 只有 unix 有、`gc_arena::SLAB_HOOK` 只在工作区 patch 的分叉里），
+# 所以所有改动只能靠真机日志验证，没有可回归的测试基线。
+# 这个 crate 复用 `sxdffle` 的离线 [patch]（把 Ruffle 的 git 依赖重定向到
+# 本地 vendor 副本），从而可以在 host 上编译并运行 `ruffle_common` 的单测。
+
+[dependencies]
+ruffle_common = { path = "../ruffle-mod/core/common" }
+
+[patch.crates-io]
+gc-arena = { path = "../gc-arena-sxd" }
+
+[patch."https://github.com/ruffle-rs/regras3"]
+regress = { path = "../vendor-crates/regras3" }
+
+[patch."https://github.com/ruffle-rs/jpegxr"]
+jpegxr = { path = "../vendor-crates/jpegxr" }
+
+[patch."https://github.com/ruffle-rs/nellymoser"]
+nellymoser-rs = { path = "../vendor-crates/nellymoser" }
+
+[patch."https://github.com/ruffle-rs/rust-flash-lso"]
+flash-lso = { path = "../vendor-crates/rust-flash-lso/flash-lso" }
+
+[patch."https://github.com/ruffle-rs/h263-rs"]
+h263-rs = { path = "../vendor-crates/h263-rs/h263" }
+h263-rs-yuv = { path = "../vendor-crates/h263-rs/yuv" }
+h263-rs-deblock = { path = "../vendor-crates/h263-rs/deblock" }
+
+[patch."https://github.com/ruffle-rs/nihav-vp6"]
+nihav_core = { path = "../vendor-crates/nihav-vp6/nihav-core" }
+nihav_codec_support = { path = "../vendor-crates/nihav-vp6/nihav-codec-support" }
+nihav_duck = { path = "../vendor-crates/nihav-vp6/nihav-duck" }

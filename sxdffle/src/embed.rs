@@ -863,6 +863,7 @@ unsafe extern "C" fn blk_visitor(
 /// 那么这 1.1GB 里有多少是活块、多少是分配器保留的空页？
 /// `mi_stats_get_json` 直接给出：normal/large/huge 的 allocated/free/reserved，
 /// 以及 pages（空闲页）、segments 计数 —— 这是后面能不能压到 600MB 的判据。
+#[cfg(not(feature = "mimalloc_v2"))]
 fn log_mi_stats_json() {
     let mut buf = vec![0u8; 8192];
     let ptr = unsafe {
@@ -926,6 +927,19 @@ fn log_thread_names() {
 /// 385 实测 idle：pages_abandoned.current = 6,584 → **411MB 属于「已废弃但没归还」的页**；
 /// 而每次 `mi_collect(true)` 都「削 0MB」——说明这些页在全局废弃链表里，
 /// 需要显式触发回收/或根本不参与 collect。先把这个数字打出来，再看回收前后变化。
+/// 0.261401：mimalloc v2 没有 `mi_stats_get_json`，这两项统计在 v2 构建下不可用。
+#[cfg(feature = "mimalloc_v2")]
+fn mi_abandoned_pages() -> Option<u64> {
+    None
+}
+
+#[cfg(feature = "mimalloc_v2")]
+fn log_mi_stats_json() {}
+/// 0.261401：v2 没有 `mi_subproc_visit_heaps`（v3 专有），v2 构建下空实现。
+#[cfg(feature = "mimalloc_v2")]
+pub fn collect_all_heaps() -> usize {
+    0
+}
 /// 0.261400：**遍历 subprocess 的每一个 heap，逐个 `mi_heap_collect(heap, true)`**。
 ///
 /// 399 的结论：废弃页不是线程退出造成的（线程堆 240→10，废弃页 6,114 不动），
@@ -938,6 +952,7 @@ fn log_thread_names() {
 /// 唯一的归还路径。
 ///
 /// 返回遍历到的堆数量。
+#[cfg(not(feature = "mimalloc_v2"))]
 pub fn collect_all_heaps() -> usize {
     #[repr(C)]
     struct SubprocId {
@@ -967,6 +982,7 @@ pub fn collect_all_heaps() -> usize {
     n
 }
 
+#[cfg(not(feature = "mimalloc_v2"))]
 fn mi_abandoned_pages() -> Option<u64> {
     let mut buf = vec![0u8; 8192];
     let ptr = unsafe {
@@ -1850,6 +1866,14 @@ mod mi_opt {
 
 /// 配置 mimalloc。幂等，只在第一次生效。
 fn configure_mimalloc() {
+    // 0.261401：mimalloc v2 的 option 枚举与 v3 完全不同（数量更少），
+    // 用 v3 的编号去 get/set 会越界。v2 构建下直接跳过调参，只做对照实验。
+    #[cfg(feature = "mimalloc_v2")]
+    {
+        log::info!("SXDffle mimalloc: v2 构建，跳过 v3 选项调参");
+        return;
+    }
+    #[allow(unreachable_code)]
     use std::sync::atomic::{AtomicBool, Ordering};
     static DONE: AtomicBool = AtomicBool::new(false);
     if DONE.swap(true, Ordering::Relaxed) {

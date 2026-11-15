@@ -78,6 +78,8 @@ tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros"] }
 
 [features]
 jpegxr = ["ruffle_core/jpegxr"]
+# 0.261401 实验：切到 mimalloc v2（v2 没有 theap/pages_abandoned 语义，用来对比废弃页是否根本不存在）
+mimalloc_v2 = ["libmimalloc-sys/v2"]
 
 # ---- 离线补丁：把 Ruffle 的 git 依赖重定向到本地副本 ----
 # 上游使用 git = "https://github.com/ruffle-rs/*"，在无法访问 github.com 的

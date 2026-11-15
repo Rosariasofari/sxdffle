@@ -926,6 +926,47 @@ fn log_thread_names() {
 /// 385 实测 idle：pages_abandoned.current = 6,584 → **411MB 属于「已废弃但没归还」的页**；
 /// 而每次 `mi_collect(true)` 都「削 0MB」——说明这些页在全局废弃链表里，
 /// 需要显式触发回收/或根本不参与 collect。先把这个数字打出来，再看回收前后变化。
+/// 0.261400：**遍历 subprocess 的每一个 heap，逐个 `mi_heap_collect(heap, true)`**。
+///
+/// 399 的结论：废弃页不是线程退出造成的（线程堆 240→10，废弃页 6,114 不动），
+/// 而是**跨线程 free**：A 线程分配的内存被 B 线程释放时，页归 A 的堆，B 无法归还，
+/// mimalloc 就把它标成 abandoned；A 之后不再碰那页，它便永远卡住。
+///
+/// 而 `mi_collect(true)` 只收集**当前线程**的默认堆，所以一直「削 0MB」。
+/// mimalloc v3 提供了 `mi_subproc_visit_heaps`，可以枚举本 subprocess 的所有堆，
+/// 再对每个堆单独 `mi_heap_collect(force=true)` —— 这才是「别的线程留下的废弃页」
+/// 唯一的归还路径。
+///
+/// 返回遍历到的堆数量。
+pub fn collect_all_heaps() -> usize {
+    #[repr(C)]
+    struct SubprocId {
+        _p: *mut core::ffi::c_void,
+    }
+    type VisitFn = extern "C" fn(*mut libmimalloc_sys::mi_heap_t, *mut core::ffi::c_void) -> bool;
+    extern "C" {
+        fn mi_subproc_main() -> SubprocId;
+        fn mi_subproc_visit_heaps(
+            sub: SubprocId,
+            visitor: VisitFn,
+            arg: *mut core::ffi::c_void,
+        ) -> bool;
+    }
+    extern "C" fn visit(heap: *mut libmimalloc_sys::mi_heap_t, arg: *mut core::ffi::c_void) -> bool {
+        unsafe {
+            libmimalloc_sys::mi_heap_collect(heap, true);
+            *(arg as *mut usize) += 1;
+        }
+        true
+    }
+    let mut n: usize = 0;
+    unsafe {
+        let sub = mi_subproc_main();
+        mi_subproc_visit_heaps(sub, visit, &mut n as *mut usize as *mut core::ffi::c_void);
+    }
+    n
+}
+
 fn mi_abandoned_pages() -> Option<u64> {
     let mut buf = vec![0u8; 8192];
     let ptr = unsafe {
@@ -5142,15 +5183,20 @@ fn render_thread(
                         log_thread_names();
                         let ab_before = mi_abandoned_pages().unwrap_or(0);
                         let rss_before = rss_mb();
+                        // 0.261400：先收集本线程默认堆，再遍历 subprocess 所有堆分别收集。
+                        // 后者才是「别的线程 cross-thread free 留下的废弃页」的归还路径。
                         unsafe { libmimalloc_sys::mi_collect(true) };
+                        let ab_mid = mi_abandoned_pages().unwrap_or(0);
+                        let heaps = collect_all_heaps();
                         let ab_after = mi_abandoned_pages().unwrap_or(0);
                         log::info!(
-                            "SXDffle embed: 废弃页回收 RSS {}MB → {}MB · 废弃页 {} → {}（{}×64KiB）",
-                            rss_before,
-                            rss_mb(),
+                            "SXDffle embed: 全堆收集 {} 个 heap · 废弃页 {} → {} → {} · RSS {}MB → {}MB",
+                            heaps,
                             ab_before,
+                            ab_mid,
                             ab_after,
-                            ab_after
+                            rss_before,
+                            rss_mb()
                         );
                     }
                 }

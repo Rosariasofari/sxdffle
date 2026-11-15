@@ -230,6 +230,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
     pub fn new(descriptors: Arc<Descriptors>, target: T) -> Result<Self, Error> {
         install_texture_pool_hook();
         install_nonfatal_error_handler(&descriptors.device);
+        let _ = DEVICE_FOR_POLL.set(descriptors.device.clone());
         if target.width() > descriptors.limits.max_texture_dimension_2d
             || target.height() > descriptors.limits.max_texture_dimension_2d
         {
@@ -461,6 +462,30 @@ fn install_nonfatal_error_handler(device: &wgpu::Device) {
     device.on_uncaptured_error(std::sync::Arc::new(|err| {
         eprintln!("SXDffle wgpu 错误（非致命，已跳过）: {err}");
     }));
+}
+
+/// 0.261408：**让 Vulkan/Mali 驱动把已释放的纹理真正还给 kgsl**。
+///
+/// 407 战斗实测（同屏对齐日志）：
+///   21:00:12  累计建 1,567MB · 删 1,230MB · 存活 337MB · **kgsl 1,332MB**
+///   → kgsl 涨落跟随「累计建」而不是「存活」，说明驱动对已销毁纹理存在滞留。
+/// 407 另一次空闲读数：kgsl 97MB（存活 72MB），说明驱动最终会还，只是时机不可控。
+///
+/// wgpu 的 `device.poll(Wait)` 会推进驱动回收队列；这里提供一个可由宿主周期调用的入口，
+/// 代价是一次队列空转（实测微秒~毫秒级），用来观察 kgsl 是否会因此掉下来。
+static DEVICE_FOR_POLL: std::sync::OnceLock<wgpu::Device> = std::sync::OnceLock::new();
+
+/// 让驱动把已完成的销毁真正回收；返回是否成功提交了一次空轮询。
+pub fn poll_gpu_idle(timeout_ms: u64) -> bool {
+    let Some(device) = DEVICE_FOR_POLL.get() else {
+        return false;
+    };
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_millis(timeout_ms)),
+        })
+        .is_ok()
 }
 
 fn install_texture_pool_hook() {

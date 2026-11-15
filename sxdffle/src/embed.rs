@@ -275,6 +275,39 @@ fn reclaim_window_tick(p: &mut ruffle_core::Player) -> Option<(usize, usize)> {
 }
 
 /// 当前进程 RSS（MB）。`/proc/self/statm` 第二列是常驻页数（页 4KB）。
+/// 0.261409 实验开关：**关掉所有我们额外加的纹理淘汰策略**。
+///
+/// 407 战斗实测的 churn：累计建 17,582 张 / 2,960MB，删 16,595 张 / 2,767MB，
+/// 而存活只有 987 张 / 193MB —— 建了又删、删了又建，说明淘汰策略和游戏的绘制节奏在互相拉扯。
+/// 配合 kgsl「跟随累计建而非存活」的观测，churn 越高显存涨得越多。
+/// 这个开关用来做 A/B：关掉淘汰后 churn 与 kgsl 峰值是否下降。
+const TEX_EVICT: bool = false;
+
+/// 0.261408：现读 `/proc/self/maps` 里 `/dev/kgsl-3d0` 的映射总字节（MB）。
+///
+/// 与 `LAST_KGSL_MB` 的区别：后者每 150 秒才更新一次，做「poll 前后」对比必须现读。
+fn kgsl_mb_now() -> u64 {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return 0;
+    };
+    let mut bytes = 0u64;
+    for line in maps.lines() {
+        if !line.contains("/dev/kgsl-3d0") {
+            continue;
+        }
+        let Some(range) = line.split_whitespace().next() else {
+            continue;
+        };
+        let Some((a, b)) = range.split_once('-') else {
+            continue;
+        };
+        if let (Ok(s), Ok(e)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) {
+            bytes += (e.saturating_sub(s)) as u64;
+        }
+    }
+    bytes / (1024 * 1024)
+}
+
 fn rss_mb() -> u64 {
     if let Ok(s) = std::fs::read_to_string("/proc/self/statm") {
         if let Some(pages) = s.split_whitespace().nth(1) {
@@ -4695,7 +4728,7 @@ fn render_thread(
                     // 改成先看这部电影的时间轴/字节有没有停下来。
                     // 0.261265：加载风暴期同样不动纹理（撤纹理要析构 GPU 资源，会抢渲染时间）。
                     let load_bursting = ruffle_common::tag_utils::ms_since_last_swf_load() < 1500;
-                    if advancing && !load_bursting {
+                    if TEX_EVICT && advancing && !load_bursting {
                         let cold_idle = 30u32;
                         let r = player
                             .try_lock()
@@ -4722,7 +4755,7 @@ fn render_thread(
                     // 这里改成硬预算：超预算就按最后绘制时间从最冷的撤。
                     {
                         const TEX_BUDGET_BYTES: usize = 400 * 1024 * 1024;
-                        if advancing && !load_bursting && cur_tex >= TEX_BUDGET_BYTES {
+                        if TEX_EVICT && advancing && !load_bursting && cur_tex >= TEX_BUDGET_BYTES {
                             let r = player
                                 .try_lock()
                                 .ok()
@@ -4748,7 +4781,7 @@ fn render_thread(
                     // 这里用内核实测值：超过 900MB 就把位图账本砍到 1/4，等下一个采样周期看效果。
                     {
                         let kgsl_mb = LAST_KGSL_MB.load(Ordering::Relaxed);
-                        if advancing && !load_bursting && kgsl_mb > 900 {
+                        if TEX_EVICT && advancing && !load_bursting && kgsl_mb > 900 {
                             let (_an, art_b, _) = ruffle_core::bitmap::bitmap_data::art_texture_stats();
                             let (_bn, bm_b) = ruffle_core::bitmap::bitmap_data::bitmap_stats();
                             let ledger = art_b.saturating_add(bm_b);
@@ -4772,7 +4805,7 @@ fn render_thread(
                         }
                     }
                     // 0.261377：**撤下从未被画过的静态图纹理**（376：存活 4,314 张里 2,981 张如此）。
-                    if advancing && !load_bursting {
+                    if TEX_EVICT && advancing && !load_bursting {
                         let r = player.try_lock().ok().map(|mut p| p.release_never_drawn_textures());
                         if let Some((nn, nleft)) = r {
                             if nn > 0 {
@@ -4787,7 +4820,7 @@ fn render_thread(
                             }
                         }
                     }
-                    if floor > 0 && cur_tex >= floor && advancing {
+                    if TEX_EVICT && floor > 0 && cur_tex >= floor && advancing {
                         // 这里在监控线程里：拿不到锁就跳过，不能阻塞渲染。
                         let released = player
                             .try_lock()
@@ -5000,6 +5033,27 @@ fn render_thread(
                             live_b / (1024 * 1024),
                             kg
                         );
+                    }
+                    // 0.261408：**周期让驱动回收**（与场景无关）。
+                    //
+                    // 407 证据：kgsl 跟随「累计建」而非「存活」→ 驱动对已销毁纹理滞留。
+                    // `device.poll(Wait)` 会推进回收队列；这里每 15 秒做一次并记录前后 kgsl，
+                    // 用数据判断它是否真的能把显存还给系统。
+                    {
+                        let before = kgsl_mb_now();
+                        let t = Instant::now();
+                        let ok = ruffle_render_wgpu::backend::poll_gpu_idle(20);
+                        let cost = t.elapsed().as_millis();
+                        let after = kgsl_mb_now();
+                        if true {
+                            log::info!(
+                                "SXDffle embed: GPU 回收 kgsl {}MB → {}MB（{}ms · ok={}）",
+                                before,
+                                after,
+                                cost,
+                                ok
+                            );
+                        }
                     }
                     log::info!(
                         "SXDffle embed: 纹理归属 · SWF静态图 {} 个/{}MB（降采样省下 {}MB）· 脚本位图 {} 个/{}MB",

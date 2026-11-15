@@ -257,6 +257,40 @@ unsafe fn slab_layout() -> Layout {
 unsafe fn slab_layout_padded() -> Layout {
     unsafe { Layout::from_size_align_unchecked(SLAB_BYTES * 2, CLASS_STEP) }
 }
+/// 0.261393：**GC slab 直接从内核 mmap，不再经过 mimalloc**。
+///
+/// 393 的空闲实测把问题指得很清楚：
+///   · 16K-64K 档 315MB，其中 GC slab 216MB（约 8,000 块 × 32KB）
+///   · 分配器碎片 ≤341MB，「历史最低 499MB · 多 529MB」里 16K-64K 一项就 +181MB
+/// 也就是说：我们把 8,000 个 32KB 的 slab 塞进了 mimalloc 的 16K-64K 尺寸类，
+/// 每个 64KB 页只要还留一个活 slab 就整页还不了 —— 碎片是这么来的。
+///
+/// 改成 mmap 直取后：
+///   · slab 不再占用 mimalloc 的 segment，碎片来源直接消失；
+///   · 整块变空时 `munmap` 立刻把虚拟地址和物理页一起还给内核；
+///   · 代价：为拿到 32KB 对齐多要一倍虚拟地址（64KB/块），物理只碰用到的部分。
+///
+/// 返回 `(对齐后的基址, mmap 原始地址)`；失败返回 `None`，调用方退回分配器路径。
+#[cfg(unix)]
+#[inline]
+unsafe fn slab_alloc_pages() -> Option<(*mut u8, usize)> {
+    let total = SLAB_BYTES * 2;
+    let p = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            total,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        return None;
+    }
+    let base = ((p as usize + SLAB_BYTES - 1) & !(SLAB_BYTES - 1)) as *mut u8;
+    Some((base, p as usize))
+}
 
 /// SXDffle 0.261183：**累计 GC 对象分配次数**。
 ///
@@ -297,25 +331,43 @@ unsafe fn gc_alloc(layout: Layout) -> *mut u8 {
         return p;
     }
     if slab.bump.is_null() || unsafe { slab.bump.add(block) } > slab.end {
-        let sl = unsafe { slab_layout() };
-        slab_hook(true);
-        let mut raw = unsafe { alloc::alloc(sl) };
-        slab_hook(false);
-        // `_pad` = 0：分配器直接给了 1MB 对齐，raw 就是基址。
-        let mut base = raw;
+        let mut base: *mut u8 = core::ptr::null_mut();
+        let mut raw_addr: usize = 0;
+        // `_pad` 当作分配路径标记：0 = 分配器对齐直取，1 = 分配器 + 手工对齐，2 = mmap。
         let mut pad_flag = 0u32;
-        if raw.is_null() {
-            // 退回旧路径：多要 1MB 再手工对齐。
-            let sl2 = unsafe { slab_layout_padded() };
+        // 0.261393：优先 mmap 直取（unix）。
+        #[cfg(unix)]
+        {
             slab_hook(true);
-            raw = unsafe { alloc::alloc(sl2) };
-            slab_hook(false);
-            if raw.is_null() {
-                slab_unlock();
-                unsafe { alloc::handle_alloc_error(sl2) };
+            if let Some((b, r)) = unsafe { slab_alloc_pages() } {
+                base = b;
+                raw_addr = r;
+                pad_flag = 2;
             }
-            base = ((raw as usize + SLAB_BYTES - 1) & !(SLAB_BYTES - 1)) as *mut u8;
-            pad_flag = 1;
+            slab_hook(false);
+        }
+        if base.is_null() {
+            let sl = unsafe { slab_layout() };
+            slab_hook(true);
+            let mut raw = unsafe { alloc::alloc(sl) };
+            slab_hook(false);
+            base = raw;
+            raw_addr = raw as usize;
+            pad_flag = 0;
+            if raw.is_null() {
+                // 退回旧路径：多要一倍再手工对齐。
+                let sl2 = unsafe { slab_layout_padded() };
+                slab_hook(true);
+                raw = unsafe { alloc::alloc(sl2) };
+                slab_hook(false);
+                if raw.is_null() {
+                    slab_unlock();
+                    unsafe { alloc::handle_alloc_error(sl2) };
+                }
+                base = ((raw as usize + SLAB_BYTES - 1) & !(SLAB_BYTES - 1)) as *mut u8;
+                raw_addr = raw as usize;
+                pad_flag = 1;
+            }
         }
         unsafe {
             let h = base as *mut SlabHdr;
@@ -323,7 +375,7 @@ unsafe fn gc_alloc(layout: Layout) -> *mut u8 {
             (*h).class = idx as u32;
             (*h).live = 0;
             (*h)._pad = pad_flag;
-            (*h).raw = raw as usize;
+            (*h).raw = raw_addr;
         }
         track_slab(base as *mut SlabHdr);
         SLAB_TOTAL.fetch_add(SLAB_BYTES, Ordering::Relaxed);
@@ -366,20 +418,29 @@ unsafe fn reclaim_slab(slab: &mut SlabClass, hdr: *mut SlabHdr) {
     SLAB_LIVE.fetch_sub(SLAB_BYTES, Ordering::Relaxed);
     SLAB_RECLAIMED.fetch_add(SLAB_BYTES, Ordering::Relaxed);
     let raw = unsafe { (*hdr).raw } as *mut u8;
-    // 按分配时的路径选 layout：两条路径的 size 不同，用错会直接崩。
-    let layout = if unsafe { (*hdr)._pad } != 0 {
-        unsafe { slab_layout_padded() }
+    let path = unsafe { (*hdr)._pad };
+    if path == 2 {
+        // 0.261393：mmap 路径 —— 整块 munmap，虚拟地址和物理页一起还给内核。
+        #[cfg(unix)]
+        unsafe {
+            libc::munmap(raw as *mut libc::c_void, SLAB_BYTES * 2);
+        }
     } else {
-        unsafe { slab_layout() }
-    };
-    // SXDffle 0.261170：归还时也打「slab 分配中」标记。
-    //
-    // 宿主要在 dealloc 里把字节从 `GC slab` 这个标签上扣掉。不打标记的话
-    // `current()` 是当时正在执行的阶段（通常是「AS3执行」），
-    // 账就会扣错人 —— 169 的「slab 实际 0MB」就是这么来的。
-    slab_hook(true);
-    unsafe { alloc::dealloc(raw, layout) };
-    slab_hook(false);
+        // 按分配时的路径选 layout：两条路径的 size 不同，用错会直接崩。
+        let layout = if path != 0 {
+            unsafe { slab_layout_padded() }
+        } else {
+            unsafe { slab_layout() }
+        };
+        // SXDffle 0.261170：归还时也打「slab 分配中」标记。
+        //
+        // 宿主要在 dealloc 里把字节从 `GC slab` 这个标签上扣掉。不打标记的话
+        // `current()` 是当时正在执行的阶段（通常是「AS3执行」），
+        // 账就会扣错人 —— 169 的「slab 实际 0MB」就是这么来的。
+        slab_hook(true);
+        unsafe { alloc::dealloc(raw, layout) };
+        slab_hook(false);
+    }
 }
 
 #[inline]

@@ -1267,6 +1267,7 @@ dependencies = [
  "gc-arena-derive",
  "hashbrown 0.17.1",
  "indexmap",
+ "libc",
  "slotmap",
  "smallvec",
 ]

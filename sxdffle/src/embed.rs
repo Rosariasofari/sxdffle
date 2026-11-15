@@ -3412,7 +3412,15 @@ fn render_thread(
                     // 连带把「物理堆」也高估了 206MB —— 这是「碎片 287MB」算错的根源。
                     let (slab_live, _slab_reclaimed) = ruffle_core::Player::gc_slab_reclaim_stats();
                     let slab_physical = slab_live.min(slab_face);
-                    let phys = total.saturating_sub(slab_face.saturating_sub(slab_physical));
+                    // 0.261393：slab 改走 mmap 后，`tag_bytes[12]`（账面）恒为 0，
+                    // 因为 slab 不再经过 mimalloc、也不会触发 `slab_hook` 记账。
+                    // 这时要把 `slab_live` 加回物理堆，否则「分配器碎片」会凭空多出
+                    // 一整个 slab 的量（约 200MB），把这一版的对比数据全部带偏。
+                    let phys = if slab_face == 0 {
+                        total.saturating_add(slab_physical)
+                    } else {
+                        total.saturating_sub(slab_face.saturating_sub(slab_physical))
+                    };
                     // SXDffle 0.261163：历史最低水位 + 差值最大的三档。
                     //
                     // 这是回答「战斗资源到底回没回来」最直接的一行：

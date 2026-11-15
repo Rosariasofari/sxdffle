@@ -85,3 +85,8 @@ version = "0.10"
 
 [dev-dependencies.trybuild]
 version = "1.0"
+
+# 0.261393：GC slab 改走 mmap 直取，需要 munmap/mmap。
+# 只在 unix（Android）上使用；Windows host 构建走 cfg 分支里的空实现。
+[dependencies.libc]
+version = "0.2"

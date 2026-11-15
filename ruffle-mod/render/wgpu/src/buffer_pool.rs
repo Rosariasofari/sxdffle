@@ -110,20 +110,56 @@ impl TexturePool {
         let mut n = 0u64;
         self.pools.retain(|k, (last, _)| {
             if now.saturating_sub(*last) > max_idle {
-                bytes += (k.size.width as u64)
-                    * (k.size.height as u64)
-                    * 4
-                    * (k.sample_count.max(1) as u64);
+                bytes += pool_bucket_bytes(&k.size, k.sample_count);
                 n += 1;
                 false
             } else {
                 true
             }
         });
+        // 0.261406：**按字节上限再砍一轮**（LRU 优先）。
+        //
+        // 战斗峰值：离屏池里同时留着 1600x900×12 张（164MB）+ 1250x650×12 张（111MB）
+        // + 一堆小尺寸，而 kgsl 峰值 2,018MB、账本只有 376MB —— 池子本身就是大头之一。
+        // 闲置超时（trim(240)）对「每帧都在用但只需要 1~2 张」的全屏尺寸完全无效，
+        // 所以这里再加一条与场景无关的硬上限：总估算字节超过 CAP 就按 LRU 撤桶。
+        const CAP_BYTES: u64 = 96 * 1024 * 1024;
+        let mut total: u64 = self
+            .pools
+            .iter()
+            .map(|(k, _)| pool_bucket_bytes(&k.size, k.sample_count))
+            .sum();
+        if total > CAP_BYTES {
+            let mut order: Vec<(u64, TextureKey)> = self
+                .pools
+                .iter()
+                .map(|(k, (last, _))| (*last, *k))
+                .collect();
+            order.sort_by_key(|(last, _)| *last);
+            for (_, key) in order {
+                if total <= CAP_BYTES {
+                    break;
+                }
+                if let Some((_last, _pool)) = self.pools.remove(&key) {
+                    let b = pool_bucket_bytes(&key.size, key.sample_count);
+                    total = total.saturating_sub(b);
+                    bytes += b;
+                    n += 1;
+                }
+            }
+        }
         self.trimmed_bytes += bytes;
         self.trimmed_pools += n;
-        crate::note_pool_trim(self.pools.len(), n, bytes);
+        crate::note_pool_trim(self.pools.len(), self.estimated_bytes(), n, bytes);
         (n, bytes)
+    }
+
+    /// 当前池子估算占用字节（按 RGBA8 × 采样数）。
+    pub fn estimated_bytes(&self) -> u64 {
+        self.pools
+            .iter()
+            .map(|(k, _)| pool_bucket_bytes(&k.size, k.sample_count))
+            .sum()
     }
 
     /// 当前桶数与累计撤掉的估算字节。
@@ -286,4 +322,9 @@ impl<Type, Description: BufferDescription> Deref for PoolEntry<Type, Description
     fn deref(&self) -> &Self::Target {
         self.item.as_ref().expect("Item should exist until dropped")
     }
+}
+
+/// 估算一个离屏纹理池桶的字节数（RGBA8 × 采样数）。
+fn pool_bucket_bytes(size: &wgpu::Extent3d, sample_count: u32) -> u64 {
+    (size.width as u64) * (size.height as u64) * 4 * (sample_count.max(1) as u64)
 }

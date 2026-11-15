@@ -4971,9 +4971,11 @@ fn render_thread(
                     {
                         let (pl_n, pl_trimmed, pl_bytes) =
                             ruffle_render_wgpu::texture_pool_stats();
+                        let live_b = ruffle_render_wgpu::texture_pool_live_bytes();
                         log::info!(
-                            "SXDffle embed: 离屏纹理池 {} 个桶 · 累计撤掉 {} 个（估算 {}MB）",
+                            "SXDffle embed: 离屏纹理池 {} 个桶 · 当前估算 {}MB · 累计撤掉 {} 个（估算 {}MB）",
                             pl_n,
+                            live_b / (1024 * 1024),
                             pl_trimmed,
                             pl_bytes / (1024 * 1024)
                         );

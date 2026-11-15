@@ -293,8 +293,14 @@ pub use crate::mesh::mesh_gpu_stats;
 
 // SXDffle 0.261179：离屏纹理池的回收统计。
 static POOL_LIVE: AtomicUsize = AtomicUsize::new(0);
+static POOL_LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static POOL_TRIMMED_POOLS: AtomicUsize = AtomicUsize::new(0);
 static POOL_TRIMMED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// 池子当前估算占用字节。
+pub fn texture_pool_live_bytes() -> usize {
+    POOL_LIVE_BYTES.load(Ordering::Relaxed)
+}
 
 /// `(当前桶数, 累计撤掉桶数, 累计撤掉估算字节)`。
 pub fn texture_pool_stats() -> (usize, usize, usize) {
@@ -305,8 +311,9 @@ pub fn texture_pool_stats() -> (usize, usize, usize) {
     )
 }
 
-pub(crate) fn note_pool_trim(live: usize, pools: u64, bytes: u64) {
+pub(crate) fn note_pool_trim(live: usize, live_bytes: u64, pools: u64, bytes: u64) {
     POOL_LIVE.store(live, Ordering::Relaxed);
+    POOL_LIVE_BYTES.store(live_bytes as usize, Ordering::Relaxed);
     if pools > 0 {
         POOL_TRIMMED_POOLS.fetch_add(pools as usize, Ordering::Relaxed);
         POOL_TRIMMED_BYTES.fetch_add(bytes as usize, Ordering::Relaxed);

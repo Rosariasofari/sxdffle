@@ -4980,6 +4980,27 @@ fn render_thread(
                             pl_bytes / (1024 * 1024)
                         );
                     }
+                    // 0.261407：**纹理流 vs kgsl 对齐**。
+                    //
+                    // 406 战斗峰值：RSS 4,241MB = mimalloc 1,811 + kgsl 1,651 + raw 573 + rw-p 432，
+                    // 而同一刻 GPU 账本只有 328MB —— kgsl 是账本的 5 倍。
+                    // 要判断这 1.3GB 是「驱动对已销毁纹理滞留」还是「我们没记账的分配」，
+                    // 必须把「累计建/删张数与字节」和 kgsl 放在同一行里按时间对齐。
+                    {
+                        let (c_n, c_b, f_n, f_b) = ruffle_render_wgpu::texture_churn_stats();
+                        let (live_b, live_n) = ruffle_render_wgpu::texture_gpu_stats();
+                        let kg = LAST_KGSL_MB.load(Ordering::Relaxed);
+                        log::info!(
+                            "SXDffle embed: 纹理流 累计建 {} 张/{}MB · 删 {} 张/{}MB · 存活 {} 张/{}MB · kgsl {}MB",
+                            c_n,
+                            c_b / (1024 * 1024),
+                            f_n,
+                            f_b / (1024 * 1024),
+                            live_n,
+                            live_b / (1024 * 1024),
+                            kg
+                        );
+                    }
                     log::info!(
                         "SXDffle embed: 纹理归属 · SWF静态图 {} 个/{}MB（降采样省下 {}MB）· 脚本位图 {} 个/{}MB",
                         art_n,

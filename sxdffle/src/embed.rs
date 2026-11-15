@@ -1462,6 +1462,26 @@ fn net_runtime() -> &'static tokio::runtime::Runtime {
             .build()
             .expect("创建 tokio runtime 失败"),
     );
+    // 0.261403：**让网络线程回收自己的 theap**。
+    //
+    // 废弃页来自「跨线程 free」：A 线程分配的页被 B 线程释放后归 A 的堆，
+    // B 还不了，只能标 abandoned；A 若不再碰那页就永远卡住。
+    // 而 `mi_collect(true)` 只回收**调用线程自己**的 theap —— 之前只有 embed 线程在调，
+    // 网络线程（reqwest 缓冲）从来没回收过。
+    //
+    // 这里在 runtime 里挂两个周期任务（worker_threads=2，能覆盖两个 worker），
+    // 每 20s 在各自线程上调一次 `mi_collect(true)`。
+    {
+        let h = rt.handle().clone();
+        for _ in 0..2 {
+            h.spawn(async {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    unsafe { libmimalloc_sys::mi_collect(true) };
+                }
+            });
+        }
+    }
     let ptr = Box::into_raw(rt);
     match NET_RT.compare_exchange(std::ptr::null_mut(), ptr, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => unsafe { &*ptr },

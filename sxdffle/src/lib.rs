@@ -499,6 +499,43 @@ fn big_header_ok(size: usize, align: usize) -> bool {
     size >= 1024 && align <= BIG_HEADER
 }
 
+/// 0.261397：**线程首次分配探针**。
+///
+/// 79 轮的结论：闲置时那 ~383MB 废弃页，对应 `theaps.total` 约 240 个
+/// 「创建又销毁」的线程堆（每个约 1.6MB）。要消掉它，必须先知道**是谁**在
+/// 短命线程上碰了 Rust 分配器。
+///
+/// 这里在每次分配的入口做一次性判断：本线程第一次分配时，读
+/// `/proc/self/task/<tid>/comm` 把线程名记下来，每个不同名字只打一条日志。
+/// 名字来自 comm（15 字符），未命名线程会是空串 —— 空串本身也是信息：
+/// 说明那是库/运行时自己 spawn 的线程。
+#[inline]
+fn probe_thread_first_alloc() {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    thread_local! {
+        static PROBED: Cell<bool> = const { Cell::new(false) };
+    }
+    if PROBED.with(|c| c.replace(true)) {
+        return;
+    }
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    let name = std::fs::read_to_string(format!("/proc/self/task/{tid}/comm"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    // 按 **tid** 去重（不是按名字）：同一个名字可能有几十个线程实例，
+    // 只有逐实例记录才能看出「到底哪类线程在批量创建/销毁」。
+    static SEEN: OnceLock<std::sync::Mutex<std::collections::BTreeSet<i64>>> = OnceLock::new();
+    let set = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let first = set
+        .lock()
+        .map(|mut g| g.len() < 400 && g.insert(tid))
+        .unwrap_or(false);
+    if first {
+        log::info!("SXDffle 线程首次分配: [{}] tid={}", name, tid);
+    }
+}
+
 fn note_alloc(ptr: *mut u8, size: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     let b = alloc_bucket(size);
@@ -589,6 +626,7 @@ fn note_free(ptr: *mut u8, size: usize, tag: u8) {
 
 unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        probe_thread_first_alloc();
         if big_header_ok(layout.size(), layout.align()) {
             let with = unsafe {
                 std::alloc::Layout::from_size_align_unchecked(
@@ -622,6 +660,7 @@ unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        probe_thread_first_alloc();
         if big_header_ok(layout.size(), layout.align()) {
             // 注意：不能直接复用 alloc —— 它拿到的是未初始化内存，
             // alloc_zeroed 的契约要求用户区全零，这里必须自己清零。
@@ -675,6 +714,7 @@ unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
         layout: std::alloc::Layout,
         new_size: usize,
     ) -> *mut u8 {
+        probe_thread_first_alloc();
         let old_big = big_header_ok(layout.size(), layout.align());
         let new_big = big_header_ok(new_size, layout.align());
         if !old_big && !new_big {

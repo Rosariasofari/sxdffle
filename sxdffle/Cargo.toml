@@ -58,6 +58,8 @@ ruffle_video_software = { path = "../ruffle-mod/video/software" }
 ruffle_frontend_utils = { path = "../ruffle-mod/frontend-utils", default-features = false, features = ["fs", "navigator", "rustls-tls"] }
 
 log = "0.4.32"
+# 0.261397：线程首次分配探针需要 gettid。
+libc = "0.2"
 
 # SXDffle：设备字体加载。中文页游大量使用设备字体（如 "Arial"），
 # 需要从 Android 系统字体目录查找；上游 ruffle-android 缺少这一层，
@@ -83,6 +85,8 @@ jpegxr = ["ruffle_core/jpegxr"]
 # 内测魔改版：本地 gc-arena（增加脚本执行中的可重入回收）
 [patch.crates-io]
 gc-arena = { path = "../gc-arena-sxd" }
+# 0.261399：jpeg-decoder 改单线程解码，避免每次 decode 现 spawn 线程堆（废弃页来源）。
+jpeg-decoder = { path = "../vendor-crates/jpeg-decoder" }
 
 [patch."https://github.com/ruffle-rs/regras3"]
 regress = { path = "../vendor-crates/regras3" }

@@ -206,3 +206,6 @@ lto = "off"
 incremental = true
 # Right between the defaults of 16 and 256, for crate fragment caching.
 codegen-units = 64
+
+[patch.crates-io]
+jpeg-decoder = { path = "../vendor-crates/jpeg-decoder" }

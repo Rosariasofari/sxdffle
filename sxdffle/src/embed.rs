@@ -2577,6 +2577,49 @@ fn render_thread(
                     let bucket = ((frame_us / 4000) as usize).min(255);
                     FRAME_HIST[bucket].fetch_add(1, Ordering::Relaxed);
                 }
+                // 0.261404：**压力位抑制**。
+                //
+                // 战斗峰值实测 4,069MB（匿名 3,731MB），其中物理堆只有 1,661MB、
+                // 分配器碎片 ≤541MB —— 也就是说峰值那 2GB 是 mimalloc 手里「已经 free、
+                // 还没还给内核」的页，而不是活对象。目标要求压力位 ≤2.5GB，
+                // 所以这里在逼近目标线时**主动**回收，而不是等 15 秒的采样节拍。
+                //
+                // 只在 embed 线程调用（战斗期的大块分配/释放都在这条线程上），
+                // 1.5 秒限流一次，避免 mi_collect 的全局锁拖慢帧。
+                {
+                    static LAST_MS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    static CHECK_MS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    static LAST_RSS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    // RSS 采样本身也有成本，1 秒一次足够。
+                    if now_ms.saturating_sub(CHECK_MS.load(Ordering::Relaxed)) >= 1000 {
+                        CHECK_MS.store(now_ms, Ordering::Relaxed);
+                        LAST_RSS.store(rss_mb(), Ordering::Relaxed);
+                    }
+                    let cur = LAST_RSS.load(Ordering::Relaxed);
+                    if cur > 2200 && now_ms.saturating_sub(LAST_MS.load(Ordering::Relaxed)) >= 1500 {
+                        LAST_MS.store(now_ms, Ordering::Relaxed);
+                        let before = rss_mb();
+                        let t = Instant::now();
+                        unsafe { libmimalloc_sys::mi_collect(true) };
+                        let cost = t.elapsed().as_millis();
+                        let after = rss_mb();
+                        if before.saturating_sub(after) >= 8 || cost >= 50 {
+                            log::info!(
+                                "SXDffle embed: 压力回收 RSS {}MB → {}MB（{}ms，触发线 2200MB）",
+                                before,
+                                after,
+                                cost
+                            );
+                        }
+                    }
+                }
                 if first_render {
                     log::info!("SXDffle embed: 首帧已渲染");
                     // 0.261356：机制自检一行打全，避免装到旧包还以为在测新机制。

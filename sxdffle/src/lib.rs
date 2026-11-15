@@ -351,7 +351,11 @@ pub fn big_alloc_top(n: usize) -> Vec<(usize, u8, usize)> {
 //   - realloc 时若跨过 64KB 边界，改成 alloc+copy+free，语义等价。
 const BIG_HEADER: usize = 16;
 
-// 0.261412：**把 ≥1MB 的大块直接走 mmap，绕开 mimalloc**。
+// 0.261415：阈值回到 256KB（413 的配置）。
+//
+// 414 把阈值降到 64KB 的实测：废弃页 6,278 → 5,957（只降 18MB，说明根因不在 ≥64KB 块），
+// 而帧 p50 从 20ms 退化到 24ms（mmap 系统调用进了热路径）。
+// 结论：大块 mmap 保留（对可回收性有实利），但阈值不再下探。
 //
 // 407/409 实测：战斗中 mimalloc 的 >8M 档 389MB、1M-8M 档 241MB，
 // 而 `pages_abandoned` 稳定 ~6,000 页（≈380MB）收不回来，已证明是跨线程 free 造成的。
@@ -360,7 +364,7 @@ const BIG_HEADER: usize = 16;
 //
 // 让它们彻底不走 mimalloc：alloc 用 mmap，free 用 munmap ——
 // 进程一 munmap，物理页立刻还给内核，不存在「废弃页」这回事。
-const LARGE_MMAP_THRESHOLD: usize = 1024 * 1024;
+const LARGE_MMAP_THRESHOLD: usize = 256 * 1024;
 const LARGE_MAGIC: u64 = 0x5358_444C_4152_4745; // SXDLARGE
 
 #[inline]

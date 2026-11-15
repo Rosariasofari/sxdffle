@@ -5,6 +5,28 @@ use std::fmt::{Debug, Formatter};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, Weak};
 
+
+/// 0.261411：**让被淘汰的纹理显式 destroy()**。
+///
+/// 407/409 实测：kgsl 跟随「累计建」而非「存活」—— 建了 2.9GB、删了 2.7GB，
+/// 存活只有 193MB，而 kgsl 峰值 1.3~1.6GB。说明只 `drop` 纹理时，Vulkan/Mali
+/// 驱动把释放推迟到不确定的时刻（等 poll/查询/设备空闲）。
+///
+/// `wgpu::Texture::destroy()` 是显式的「我不再用了，尽快收回」，比等 drop 更及时。
+/// 这里包一层，凡是池子淘汰/桶被 trim/进程回收时都走 destroy。
+pub struct PooledGpuTexture(pub wgpu::Texture, pub wgpu::TextureView);
+
+impl std::fmt::Debug for PooledGpuTexture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PooledGpuTexture").field(&self.0).finish()
+    }
+}
+
+impl Drop for PooledGpuTexture {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
 type PoolInner<T> = Mutex<Vec<T>>;
 type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) -> Type>;
 
@@ -21,7 +43,7 @@ type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) -> 
 pub struct TexturePool {
     pools: FnvHashMap<
         TextureKey,
-        (u64, BufferPool<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>),
+        (u64, BufferPool<PooledGpuTexture, AlwaysCompatible>),
     >,
     globals_cache: FnvHashMap<GlobalsKey, Arc<Globals>>,
     tick: u64,
@@ -54,7 +76,7 @@ impl TexturePool {
         usage: wgpu::TextureUsages,
         format: wgpu::TextureFormat,
         sample_count: u32,
-    ) -> PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible> {
+    ) -> PoolEntry<PooledGpuTexture, AlwaysCompatible> {
         let key = TextureKey {
             size,
             usage,
@@ -91,7 +113,7 @@ impl TexturePool {
                     usage,
                 });
                 let view = texture.create_view(&Default::default());
-                (texture, view)
+                PooledGpuTexture(texture, view)
             }));
             (0u64, pool)
         });

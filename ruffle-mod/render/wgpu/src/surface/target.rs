@@ -65,7 +65,7 @@ pub struct FrameBuffer {
 /// (when rendering to the main screen), or rendering to a non-pooled `Texture`
 /// (when doing an offscreen render to a BitmapData texture)
 pub enum PoolOrArcTexture {
-    Pool(PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>),
+    Pool(PoolEntry<crate::buffer_pool::PooledGpuTexture, AlwaysCompatible>),
     Manual((wgpu::Texture, wgpu::TextureView)),
 }
 
@@ -136,7 +136,7 @@ impl FrameBuffer {
 
 #[derive(Debug)]
 pub struct BlendBuffer {
-    texture: PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>,
+    texture: PoolEntry<crate::buffer_pool::PooledGpuTexture, AlwaysCompatible>,
 }
 
 impl BlendBuffer {
@@ -163,7 +163,7 @@ impl BlendBuffer {
 
 #[derive(Debug)]
 pub struct StencilBuffer {
-    texture: PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>,
+    texture: PoolEntry<crate::buffer_pool::PooledGpuTexture, AlwaysCompatible>,
 }
 
 impl StencilBuffer {

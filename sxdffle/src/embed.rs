@@ -275,13 +275,19 @@ fn reclaim_window_tick(p: &mut ruffle_core::Player) -> Option<(usize, usize)> {
 }
 
 /// 当前进程 RSS（MB）。`/proc/self/statm` 第二列是常驻页数（页 4KB）。
-/// 0.261409 实验开关：**关掉所有我们额外加的纹理淘汰策略**。
+/// 0.261410：**区分「热淘汰」与「冷淘汰」**。
 ///
-/// 407 战斗实测的 churn：累计建 17,582 张 / 2,960MB，删 16,595 张 / 2,767MB，
-/// 而存活只有 987 张 / 193MB —— 建了又删、删了又建，说明淘汰策略和游戏的绘制节奏在互相拉扯。
-/// 配合 kgsl「跟随累计建而非存活」的观测，churn 越高显存涨得越多。
-/// 这个开关用来做 A/B：关掉淘汰后 churn 与 kgsl 峰值是否下降。
-const TEX_EVICT: bool = false;
+/// 409（全部淘汰关闭）战斗实测：RSS 冲到 4,861MB 仍在涨，GPU 账本 位图 1,425MB + 静态 1,212MB
+/// = 2.6GB —— 完全不淘汰会让「活纹理」无限膨胀，比 churn 更糟。
+///
+/// 而 407（全部淘汰开启）的 churn 是存活量的 15 倍：累计建 2,960MB、删 2,767MB、活 193MB，
+/// kgsl 跟着累计建走（1.3~1.6GB）。
+///
+/// 结论：**按「最近有没有被画」淘汰热纹理（预算/kgsl 两条）才是 churn 元凶**；
+/// 按「整部电影冷了 / 从没画过」淘汰冷纹理不会立刻被重建，应该保留。
+///
+/// 这个开关先关掉两条热淘汰做 A/B。
+const TEX_EVICT_HOT: bool = false;
 
 /// 0.261408：现读 `/proc/self/maps` 里 `/dev/kgsl-3d0` 的映射总字节（MB）。
 ///
@@ -4728,7 +4734,7 @@ fn render_thread(
                     // 改成先看这部电影的时间轴/字节有没有停下来。
                     // 0.261265：加载风暴期同样不动纹理（撤纹理要析构 GPU 资源，会抢渲染时间）。
                     let load_bursting = ruffle_common::tag_utils::ms_since_last_swf_load() < 1500;
-                    if TEX_EVICT && advancing && !load_bursting {
+                    if advancing && !load_bursting {
                         let cold_idle = 30u32;
                         let r = player
                             .try_lock()
@@ -4755,7 +4761,7 @@ fn render_thread(
                     // 这里改成硬预算：超预算就按最后绘制时间从最冷的撤。
                     {
                         const TEX_BUDGET_BYTES: usize = 400 * 1024 * 1024;
-                        if TEX_EVICT && advancing && !load_bursting && cur_tex >= TEX_BUDGET_BYTES {
+                        if TEX_EVICT_HOT && advancing && !load_bursting && cur_tex >= TEX_BUDGET_BYTES {
                             let r = player
                                 .try_lock()
                                 .ok()
@@ -4781,7 +4787,7 @@ fn render_thread(
                     // 这里用内核实测值：超过 900MB 就把位图账本砍到 1/4，等下一个采样周期看效果。
                     {
                         let kgsl_mb = LAST_KGSL_MB.load(Ordering::Relaxed);
-                        if TEX_EVICT && advancing && !load_bursting && kgsl_mb > 900 {
+                        if TEX_EVICT_HOT && advancing && !load_bursting && kgsl_mb > 900 {
                             let (_an, art_b, _) = ruffle_core::bitmap::bitmap_data::art_texture_stats();
                             let (_bn, bm_b) = ruffle_core::bitmap::bitmap_data::bitmap_stats();
                             let ledger = art_b.saturating_add(bm_b);
@@ -4805,7 +4811,7 @@ fn render_thread(
                         }
                     }
                     // 0.261377：**撤下从未被画过的静态图纹理**（376：存活 4,314 张里 2,981 张如此）。
-                    if TEX_EVICT && advancing && !load_bursting {
+                    if advancing && !load_bursting {
                         let r = player.try_lock().ok().map(|mut p| p.release_never_drawn_textures());
                         if let Some((nn, nleft)) = r {
                             if nn > 0 {
@@ -4820,7 +4826,7 @@ fn render_thread(
                             }
                         }
                     }
-                    if TEX_EVICT && floor > 0 && cur_tex >= floor && advancing {
+                    if floor > 0 && cur_tex >= floor && advancing {
                         // 这里在监控线程里：拿不到锁就跳过，不能阻塞渲染。
                         let released = player
                             .try_lock()

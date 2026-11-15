@@ -28,6 +28,8 @@ serde_json = "1"
 mimalloc = "0.1"
 # 需要直接调用 mi_collect 强制归还空闲页（mimalloc 不看 malloc_trim）
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
+# 0.261416 实验：jemalloc 作为可选分配器（A/B 对比 mimalloc 的废弃页问题）
+tikv-jemallocator = { version = "0.6", optional = true }
 android-activity = { version = "0.6.1", features = ["game-activity"] }
 android_logger = "0.15.1"
 
@@ -80,6 +82,10 @@ tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros"] }
 jpegxr = ["ruffle_core/jpegxr"]
 # 0.261401 实验：切到 mimalloc v2（v2 没有 theap/pages_abandoned 语义，用来对比废弃页是否根本不存在）
 mimalloc_v2 = ["libmimalloc-sys/v2"]
+# 0.261416：用 jemalloc 替换 mimalloc
+alloc_jemalloc = ["dep:tikv-jemallocator"]
+# 0.261418：用系统分配器（Android = scudo）做 A/B
+alloc_system = []
 
 # ---- 离线补丁：把 Ruffle 的 git 依赖重定向到本地副本 ----
 # 上游使用 git = "https://github.com/ruffle-rs/*"，在无法访问 github.com 的

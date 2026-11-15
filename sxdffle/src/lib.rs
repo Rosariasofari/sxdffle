@@ -268,8 +268,39 @@ struct TrackingAlloc {
     //
     // 注意：绝不能在 preload 期间调 mi_collect(true)，它会锁住所有线程堆，
     // 0.261075 的「加载卡 96%」就是这么来的。只在 onTrimMemory 里用。
-    inner: mimalloc::MiMalloc,
+    inner: InnerAlloc,
 }
+
+// 0.261416：分配器后端可切换。
+//
+// 默认 mimalloc（低碎片、按 size-class 归还页），但在「跨线程 free」场景下会留下
+// 收不回的 `pages_abandoned`（实测 ~6,000 页 ≈ 380MB）。
+// `--features alloc_jemalloc` 时换成 jemalloc 做 A/B：它的线程缓存会把跨线程释放
+// 交还给原线程的 arena，不存在 abandoned 页概念。
+#[cfg(feature = "alloc_jemalloc")]
+struct InnerAlloc;
+
+#[cfg(feature = "alloc_jemalloc")]
+unsafe impl std::alloc::GlobalAlloc for InnerAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        unsafe { tikv_jemallocator::Jemalloc.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { tikv_jemallocator::Jemalloc.dealloc(ptr, layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        unsafe { tikv_jemallocator::Jemalloc.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        unsafe { tikv_jemallocator::Jemalloc.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[cfg(feature = "alloc_system")]
+type InnerAlloc = std::alloc::System;
+
+#[cfg(all(not(feature = "alloc_system"), not(feature = "alloc_jemalloc")))]
+type InnerAlloc = mimalloc::MiMalloc;
 
 // ---- 大块分配直方图 ----
 //
@@ -813,10 +844,17 @@ unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
     }
 }
 
+#[cfg(feature = "alloc_jemalloc")]
 #[global_allocator]
-static GLOBAL_ALLOC: TrackingAlloc = TrackingAlloc {
-    inner: mimalloc::MiMalloc,
-};
+static GLOBAL_ALLOC: TrackingAlloc = TrackingAlloc { inner: InnerAlloc };
+
+#[cfg(feature = "alloc_system")]
+#[global_allocator]
+static GLOBAL_ALLOC: TrackingAlloc = TrackingAlloc { inner: std::alloc::System };
+
+#[cfg(all(not(feature = "alloc_system"), not(feature = "alloc_jemalloc")))]
+#[global_allocator]
+static GLOBAL_ALLOC: TrackingAlloc = TrackingAlloc { inner: mimalloc::MiMalloc };
 
 use custom_event::RuffleEvent;
 

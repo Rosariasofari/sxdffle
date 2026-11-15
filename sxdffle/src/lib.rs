@@ -351,6 +351,53 @@ pub fn big_alloc_top(n: usize) -> Vec<(usize, u8, usize)> {
 //   - realloc 时若跨过 64KB 边界，改成 alloc+copy+free，语义等价。
 const BIG_HEADER: usize = 16;
 
+// 0.261412：**把 ≥1MB 的大块直接走 mmap，绕开 mimalloc**。
+//
+// 407/409 实测：战斗中 mimalloc 的 >8M 档 389MB、1M-8M 档 241MB，
+// 而 `pages_abandoned` 稳定 ~6,000 页（≈380MB）收不回来，已证明是跨线程 free 造成的。
+// 这些大块的典型来源就是 SWF 原始字节（单部 1~33MB）与战斗数据：
+// 网络线程分配 → embed 线程解析后释放，正好构成「跨线程 free」。
+//
+// 让它们彻底不走 mimalloc：alloc 用 mmap，free 用 munmap ——
+// 进程一 munmap，物理页立刻还给内核，不存在「废弃页」这回事。
+const LARGE_MMAP_THRESHOLD: usize = 1024 * 1024;
+const LARGE_MAGIC: u64 = 0x5358_444C_4152_4745; // SXDLARGE
+
+#[inline]
+fn large_mmap_ok(size: usize, align: usize) -> bool {
+    size >= LARGE_MMAP_THRESHOLD && align <= 16
+}
+
+#[inline]
+unsafe fn large_mmap_alloc(size: usize) -> *mut u8 {
+    let total = (size + BIG_HEADER + 4095) & !4095;
+    let p = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            total,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        return core::ptr::null_mut();
+    }
+    unsafe {
+        *(p as *mut u64) = LARGE_MAGIC;
+        *((p as *mut u64).add(1)) = total as u64;
+    }
+    unsafe { (p as *mut u8).add(BIG_HEADER) }
+}
+
+#[inline]
+unsafe fn large_mmap_free(ptr: *mut u8) {
+    let base = unsafe { ptr.sub(BIG_HEADER) } as *mut u8;
+    let total = unsafe { *((base as *mut u64).add(1)) } as usize;
+    unsafe { libc::munmap(base as *mut libc::c_void, total) };
+}
+
 // ---------------------------------------------------------------------------
 // SXDffle 0.261169：**小对象采样账本**
 //
@@ -627,6 +674,14 @@ fn note_free(ptr: *mut u8, size: usize, tag: u8) {
 unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         probe_thread_first_alloc();
+        // 0.261412：≥1MB 直接 mmap，不进 mimalloc。
+        if large_mmap_ok(layout.size(), layout.align()) {
+            let p = unsafe { large_mmap_alloc(layout.size()) };
+            if !p.is_null() {
+                note_alloc(p, layout.size());
+            }
+            return p;
+        }
         if big_header_ok(layout.size(), layout.align()) {
             let with = unsafe {
                 std::alloc::Layout::from_size_align_unchecked(
@@ -661,6 +716,14 @@ unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         probe_thread_first_alloc();
+        // 0.261412：mmap 出来本来就是零页。
+        if large_mmap_ok(layout.size(), layout.align()) {
+            let p = unsafe { large_mmap_alloc(layout.size()) };
+            if !p.is_null() {
+                note_alloc(p, layout.size());
+            }
+            return p;
+        }
         if big_header_ok(layout.size(), layout.align()) {
             // 注意：不能直接复用 alloc —— 它拿到的是未初始化内存，
             // alloc_zeroed 的契约要求用户区全零，这里必须自己清零。
@@ -678,7 +741,12 @@ unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        let big = big_header_ok(layout.size(), layout.align());
+        // 0.261412：≥1MB 是我们自己 mmap 的，直接 munmap（物理页立即归还）。
+        if large_mmap_ok(layout.size(), layout.align()) {
+            note_free(ptr, layout.size(), ruffle_core::alloc_tag::current());
+            unsafe { large_mmap_free(ptr) };
+            return;
+        }        let big = big_header_ok(layout.size(), layout.align());
         let hdr_tag = if big {
             unsafe { *(ptr.sub(BIG_HEADER)) }
         } else {

@@ -25,7 +25,7 @@ use std::cell::Cell;
 /// 是仅次于 GC slab 和 AS3执行 的第三大块，但它是个垃圾桶：
 /// tick、采样、JNI 消息、tokio 网络线程全都落在里面，没法动手。
 /// 拆成 tick / 采样 / 消息 三类之后，下次就能指到具体那一段。
-pub const TAG_COUNT: usize = 21;
+pub const TAG_COUNT: usize = 26;
 
 /// 0.261219：把 `宿主Tick` 那 318MB 再拆两刀。
 ///
@@ -42,6 +42,22 @@ pub const TAG_ENGINE_FRAME: u8 = 19;
 
 /// 0.261363：`run_all_phases_avm2` 里 **construct 阶段** 的分配。
 pub const TAG_CONSTRUCT_FRAME: u8 = 20;
+
+/// 0.261391：把 `引擎帧` 剩下的 232MB 按阶段拆开。
+///
+/// 75 轮的空闲实测：大块归属里 `引擎帧 232MB`（其中 16K-64K 档 138MB），
+/// 是全表最大的一项，而 Flash 没有对应物。construct 已经有独立标签，
+/// 但 enter / frame_scripts / exit 三段仍然混在 19 里，看不出是谁。
+/// 这三段加上后，`引擎帧` 只会剩下 run_frame 里真正的「其它」。
+pub const TAG_FRAME_ENTER: u8 = 21;
+pub const TAG_FRAME_SCRIPTS: u8 = 22;
+pub const TAG_FRAME_EXIT: u8 = 23;
+
+/// 0.261392：`引擎帧` 拆完 enter/construct/scripts/exit 后仍有 233MB 不在这四段里，
+/// 只剩下 `run_frame` 的两块：**preload**（加载/解析/构造）和 **post_frame_callbacks**。
+/// 这两个标签就是为了确认 233MB 到底挂在哪一边。
+pub const TAG_FRAME_PRELOAD: u8 = 24;
+pub const TAG_FRAME_CALLBACK: u8 = 25;
 
 /// tick 阶段（`Player::tick`：update / timers / sockets / run_frame 之外的部分）。
 pub const TAG_HOST_TICK: u8 = 14;
@@ -77,6 +93,13 @@ pub const NAMES: [&str; TAG_COUNT] = [
     // 0.261363：把「引擎帧」再拆一刀 —— 361 日志里 16K-64K 档的「引擎帧」占 182MB，
     // 需要知道它是「构造帧时创建对象」还是「帧内其它分配」。
     "构造帧",
+    // 0.261391：再把 enter / frame_scripts / exit 三段拆出来。
+    "帧Enter",
+    "帧脚本",
+    "帧Exit",
+    // 0.261392：run_frame 剩下的两块。
+    "帧Preload",
+    "帧回调",
 ];
 
 thread_local! {

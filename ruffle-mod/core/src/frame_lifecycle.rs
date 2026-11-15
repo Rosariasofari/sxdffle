@@ -163,6 +163,8 @@ pub fn run_all_phases_avm2<'gc>(context: &mut UpdateContext<'gc>) {
     ADVANCE_US.store(0, std::sync::atomic::Ordering::Relaxed);
     let t0 = std::time::Instant::now();
     *context.frame_phase = FramePhase::Enter;
+    // 0.261391：enter 阶段独立记账（原来混在 `引擎帧` 里）。
+    let _sxd_tag_enter = crate::alloc_tag::Guard::new(crate::alloc_tag::TAG_FRAME_ENTER);
     OrphanManager::each_orphan_obj(context, |orphan, context| {
         orphan.enter_frame(context);
     });
@@ -194,6 +196,8 @@ pub fn run_all_phases_avm2<'gc>(context: &mut UpdateContext<'gc>) {
 
     let t2 = std::time::Instant::now();
     *context.frame_phase = FramePhase::FrameScripts;
+    // 0.261391：帧脚本阶段独立记账。
+    let _sxd_tag_scripts = crate::alloc_tag::Guard::new(crate::alloc_tag::TAG_FRAME_SCRIPTS);
     OrphanManager::each_orphan_obj(context, |orphan, context| {
         orphan.run_frame_scripts(context);
     });
@@ -203,6 +207,8 @@ pub fn run_all_phases_avm2<'gc>(context: &mut UpdateContext<'gc>) {
 
     let t3 = std::time::Instant::now();
     *context.frame_phase = FramePhase::Exit;
+    // 0.261391：exit 阶段独立记账。
+    let _sxd_tag_exit = crate::alloc_tag::Guard::new(crate::alloc_tag::TAG_FRAME_EXIT);
     broadcast_frame_exited(context);
     let t3a = std::time::Instant::now();
     let p4_us = t3a.duration_since(t3).as_micros() as u64;

@@ -2289,6 +2289,9 @@ impl Player {
         // SXDffle：把一帧拆成 preload / update 两段。
         // 96% 那次 tick 9418ms，必须分清是"解析"还是"跑脚本"。
         let t_preload = std::time::Instant::now();
+        // 0.261392：preload 独立记账（233MB `引擎帧` 的两大嫌疑之一）。
+        let _sxd_tag_preload =
+            crate::alloc_tag::Guard::new(crate::alloc_tag::TAG_FRAME_PRELOAD);
         let preload_finished = self.preload(&mut execution_limit);
         let preload_ms = t_preload.elapsed().as_millis();
 
@@ -2311,6 +2314,9 @@ impl Player {
 
             // Only run the current list of callbacks - any callbacks added during callback execution
             // will be run at the end of the *next* frame.
+            // 0.261392：帧回调独立记账（233MB 的另一嫌疑）。
+            let _sxd_tag_cb =
+                crate::alloc_tag::Guard::new(crate::alloc_tag::TAG_FRAME_CALLBACK);
             for cb in std::mem::take(context.post_frame_callbacks) {
                 (cb.callback)(context, cb.data);
             }

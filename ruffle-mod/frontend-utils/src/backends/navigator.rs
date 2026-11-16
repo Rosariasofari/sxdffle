@@ -732,6 +732,88 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     rb.header("Content-Type", &mime).body(body_data.clone())
                 };
 
+                // 0.261420：**SWF 下载整块读取 + 整体重试**。
+                //
+                // 419 真机日志：战报加载时 ji_an_yue_shi1.swf(21.9MB) / war_effect_resources.swf(21.4MB)
+                // 报 `FetchError("error decoding response body")` —— 响应头拿到了，body 读到一半断了。
+                // 原来的重试只包了 `send()`（拿响应头），body 阶段失败直接返回错误，游戏表现为特效资源缺失。
+                //
+                // 这里对 .swf 走专用路径：send + bytes 一起放进重试循环（最多 3 次），
+                // 成功后整块返回（同时进 HTTP 缓存）。SWF 本来就会整块常驻，不额外增加峰值。
+                if is_get && processed_url.path().ends_with(".swf") {
+                    let mut attempt = 0u32;
+                    loop {
+                        let response = match spawn_tokio(build().send()).await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                attempt += 1;
+                                let transient = e.is_timeout() || e.is_connect() || e.is_request() || e.is_body();
+                                if transient && attempt <= 3 {
+                                    warn!(
+                                        "SXDffle: SWF 请求失败，第 {} 次重试（{}）：{}",
+                                        attempt, e, processed_url
+                                    );
+                                    Timer::after(Duration::from_millis(400 * attempt as u64)).await;
+                                    continue;
+                                }
+                                return Err(ErrorResponse {
+                                    url: processed_url.to_string(),
+                                    error: Error::FetchError(e.to_string()),
+                                });
+                            }
+                        };
+                        let swf_url = response.url().to_string();
+                        let status_code = response.status().as_u16();
+                        let redirected = *response.url() != processed_url;
+                        let ctype = response
+                            .headers()
+                            .get("Content-Type")
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.to_string());
+                        let swf_encoding = ctype.as_deref().and_then(get_encoding);
+                        if !response.status().is_success() {
+                            return Err(ErrorResponse {
+                                url: swf_url.clone(),
+                                error: Error::HttpNotOk(
+                                    format!("Got {}", response.status()),
+                                    status_code,
+                                    redirected,
+                                    response.content_length().unwrap_or_default(),
+                                ),
+                            });
+                        }
+                        match spawn_tokio(response.bytes()).await {
+                            Ok(bytes) => {
+                                http_cache::store(&processed_url, &bytes);
+                                let cached: Box<dyn SuccessResponse> = Box::new(Response {
+                                    url: swf_url,
+                                    response_body: ResponseBody::File(Ok(bytes.to_vec())),
+                                    text_encoding: swf_encoding,
+                                    status: status_code,
+                                    redirected,
+                                });
+                                return Ok(cached);
+                            }
+                            Err(e) => {
+                                attempt += 1;
+                                let transient =
+                                    e.is_timeout() || e.is_connect() || e.is_request() || e.is_body();
+                                if transient && attempt <= 3 {
+                                    warn!(
+                                        "SXDffle: SWF body 读取失败，第 {} 次重试（{}）：{}",
+                                        attempt, e, processed_url
+                                    );
+                                    Timer::after(Duration::from_millis(400 * attempt as u64)).await;
+                                    continue;
+                                }
+                                return Err(ErrorResponse {
+                                    url: processed_url.to_string(),
+                                    error: Error::FetchError(e.to_string()),
+                                });
+                            }
+                        }
+                    }
+                }
                 let mut attempt = 0u32;
                 let response = loop {
                     match spawn_tokio(build().send()).await {

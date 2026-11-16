@@ -23,13 +23,14 @@ use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle};
 use ruffle_render::pixel_bender_support::PixelBenderShaderArgument;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::shape_utils::DistilledShape;
+use ruffle_render::tessellator::{DrawType, Mesh, ShapeTessellator};
 use ruffle_render::transform::Transform;
 use std::any::Any;use std::borrow::Cow;
 use std::sync::Arc;
 use swf::Color;
 use vello_cpu::color::{AlphaColor, PremulRgba8, Srgb};
 use vello_cpu::peniko::{ImageQuality, ImageSampler};
-use vello_cpu::kurbo::{Affine, Rect};
+use vello_cpu::kurbo::{Affine, BezPath, Rect};
 use vello_cpu::{Image, ImageSource, Pixmap, RenderContext, Resources};
 
 /// 位图句柄：直接持有解码后的 CPU 像素（不再上传 GPU）。
@@ -49,11 +50,15 @@ impl std::fmt::Debug for CpuBitmapHandle {
 impl BitmapHandleImpl for CpuBitmapHandle {}
 
 /// 形状句柄：M1 阶段只保存原始网格，光栅化在 M1.1 实现。
-pub struct CpuShapeHandle;
+pub struct CpuShapeHandle {
+    pub mesh: Mesh,
+}
 
 impl std::fmt::Debug for CpuShapeHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CpuShapeHandle").finish()
+        f.debug_struct("CpuShapeHandle")
+            .field("draws", &self.mesh.draws.len())
+            .finish()
     }
 }
 
@@ -176,6 +181,56 @@ impl CpuRenderBackend {
         self.ctx.reset_transform();
     }
 
+    /// 0.261433：**三角网格光栅化**（M1.1）。
+    ///
+    /// ruffle 的形状在注册时已被 `ShapeTessellator` 三角化：每个顶点带颜色。
+    /// vello_cpu 只会填路径，所以这里把同色三角形合并成一条 BezPath 再一次填充 ——
+    /// 纯色 UI 形状（边框/文字/按钮底）通常只有 1~3 种颜色，合并后开销很小。
+    /// 渐变draw按三角形平均色近似（M1.1 够用，M1.3 再上真渐变）。
+    fn draw_shape(&mut self, shape: &ShapeHandle, transform: &Transform) {
+        let any: &dyn Any = &*shape.0;
+        let Some(h) = any.downcast_ref::<CpuShapeHandle>() else {
+            return;
+        };
+        self.ctx.set_transform(to_affine(&transform.matrix));
+        for draw in &h.mesh.draws {
+            let _ = &draw.draw_type;
+            if matches!(draw.draw_type, DrawType::Bitmap(_)) {
+                // M1.3：位图填充（图案/纹理）暂跳过。
+                continue;
+            }
+            let mut groups: FnvHashMap<(u8, u8, u8, u8), BezPath> = FnvHashMap::default();
+            for tri in draw.indices.chunks_exact(3) {
+                let (Some(a), Some(b), Some(c)) = (
+                    draw.vertices.get(tri[0] as usize),
+                    draw.vertices.get(tri[1] as usize),
+                    draw.vertices.get(tri[2] as usize),
+                ) else {
+                    continue;
+                };
+                // 三角形平均色（分数 alpha 也参与平均）
+                let avg = |get: fn(&swf::Color) -> u8| {
+                    ((get(&a.color) as u16 + get(&b.color) as u16 + get(&c.color) as u16) / 3) as u8
+                };
+                let key = (
+                    avg(|c| c.r),
+                    avg(|c| c.g),
+                    avg(|c| c.b),
+                    avg(|c| c.a),
+                );
+                let path = groups.entry(key).or_default();
+                path.move_to((a.x as f64, a.y as f64));
+                path.line_to((b.x as f64, b.y as f64));
+                path.line_to((c.x as f64, c.y as f64));
+                path.close_path();
+            }
+            for ((r, g, b, a), path) in groups {
+                self.ctx.set_paint(to_color(Color { r, g, b, a }));
+                self.ctx.fill_path(&path);
+            }
+        }
+        self.ctx.reset_transform();
+    }
     fn run_commands(&mut self, commands: &CommandList) {
         for command in commands.commands.iter() {
             match command {
@@ -186,7 +241,7 @@ impl CpuRenderBackend {
                     self.run_commands(list);
                     self.ctx.pop_layer();
                 }
-                Command::RenderShape { .. } => {}
+                Command::RenderShape { shape, transform } => self.draw_shape(shape, transform),
                 Command::DrawLine { .. } | Command::DrawLineRect { .. } => {}
                 Command::RenderStage3D { .. } => {}
                 Command::RenderAlphaMask { .. }
@@ -213,9 +268,10 @@ impl RenderBackend for CpuRenderBackend {
         self.ctx = RenderContext::new(w, h);
     }
 
-    fn register_shape(&mut self, shape: DistilledShape, _bitmap_source: &dyn BitmapSource) -> ShapeHandle {
-        let _ = shape;
-        ShapeHandle(Arc::new(CpuShapeHandle))
+    fn register_shape(&mut self, shape: DistilledShape, bitmap_source: &dyn BitmapSource) -> ShapeHandle {
+        let mut tess = ShapeTessellator::new();
+        let mesh = tess.tessellate_shape(shape, bitmap_source);
+        ShapeHandle(Arc::new(CpuShapeHandle { mesh }))
     }
 
     fn render_offscreen(

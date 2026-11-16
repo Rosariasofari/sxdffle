@@ -12,7 +12,7 @@ description = "SXDffle CPU (software) render backend built on vello_cpu"
 workspace = true
 
 [dependencies]
-ruffle_render = { path = ".." }
+ruffle_render = { path = "..", features = ["tessellator"] }
 ruffle_wstr = { path = "../../wstr" }
 swf = { path = "../../swf" }
 tracing = { workspace = true }

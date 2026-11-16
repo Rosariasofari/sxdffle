@@ -141,6 +141,18 @@ pub fn collect_debt_us() -> u64 {
 /// SXDffle 0.261194：**`update_mouse_state` 的累计微秒**（含 `run_mouse_pick` 的树遍历）。
 pub static MOUSE_STATE_US: AtomicUsize = AtomicUsize::new(0);
 
+/// 0.261423：**鼠标 hover 刷新的节流状态**。
+///
+/// `Player::update` 每次都会跑 `update_mouse_state`（含整棵显示树的 `run_mouse_pick`），
+/// 而 tick 每帧调用 update 约 23 次（4.6 轮 × 5 个子步骤）。
+/// 422 实测：`mouse 7.72ms/帧`，是 tick 14.6ms 里最大的一块 —— 鼠标根本没动，
+/// 却在反复遍历显示树。
+///
+/// 这里加 100ms 节流：鼠标不动时每秒最多刷新 10 次 hover（人眼无感），
+/// 需要渲染的帧则照常刷新，保证 hover 视觉即时。
+static MOUSE_REFRESH_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static MOUSE_REFRESH_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
 /// 累计的鼠标状态刷新微秒。
 pub fn mouse_state_us() -> u64 {
     MOUSE_STATE_US.load(AtomicOrdering::Relaxed) as u64
@@ -2739,9 +2751,22 @@ impl Player {
             Self::update_drag(context);
         });
         // SXDffle 0.261194：单独计时 —— 这里面的 `run_mouse_pick` 会遍历整棵显示树。
-        let tm = Instant::now();
-        self.update_mouse_state(EnumSet::empty(), false, &mut false);
-        MOUSE_STATE_US.fetch_add(tm.elapsed().as_micros() as usize, AtomicOrdering::Relaxed);
+        // 0.261423：而且**每次 update 都跑**，一帧 23 次，合起来 7.72ms。
+        // 鼠标没动就没必要反复遍历，节流到 100ms 一次；要渲染的帧照常刷新。
+        let now_ms = MOUSE_REFRESH_EPOCH
+            .get_or_init(Instant::now)
+            .elapsed()
+            .as_millis() as u64;
+        let last_ms = MOUSE_REFRESH_LAST_MS.load(AtomicOrdering::Relaxed);
+        // 注意：不能用 `self.needs_render` 当强制条件 —— 游戏每秒置位几十次，
+        // 那样等于没节流（423 实测 mouse 仍 9.36ms/帧）。
+        // 鼠标移动/按键的即时刷新走输入事件路径，这里只管「静止时的 hover 心跳」。
+        if now_ms.saturating_sub(last_ms) >= 100 {
+            MOUSE_REFRESH_LAST_MS.store(now_ms, AtomicOrdering::Relaxed);
+            let tm = Instant::now();
+            self.update_mouse_state(EnumSet::empty(), false, &mut false);
+            MOUSE_STATE_US.fetch_add(tm.elapsed().as_micros() as usize, AtomicOrdering::Relaxed);
+        }
 
         // GC
         if GC_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed) {

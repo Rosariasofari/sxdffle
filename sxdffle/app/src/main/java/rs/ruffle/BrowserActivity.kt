@@ -175,6 +175,8 @@ class BrowserActivity : AppCompatActivity() {
 
     /** 调试开关：音频 / ExternalInterface（用于二分内存增长来源，下次进入生效） */
     private var audioEnabled = true
+    /** 0.261422：帧率上限（60 或 30），30fps 时渲染间隔 33ms。 */
+    private var fpsLimit = 60
     private var externalEnabled = true
 
     /** flash.cn 游戏页最近几次进入的时间，用来识别"登录票据被拒 → 无限回登录页" */
@@ -308,6 +310,7 @@ class BrowserActivity : AppCompatActivity() {
         setContentView(R.layout.activity_browser)
         loadStageSize()
         loadUiPrefs()
+        applyFpsLimit()
         // 首次启动把内置的联运平台清单导进收藏夹（之后就是一个普通分组）
         importDefaultBookmarksOnce()
 
@@ -1000,6 +1003,8 @@ class BrowserActivity : AppCompatActivity() {
         // 先按调试开关把用不到的项收起来，再量高度 ——
         // 否则量出来的高度里含着隐藏项，底部会空出一截。
         applyDebugVisibility(view)
+        view.findViewById<android.widget.TextView>(R.id.menuFpsLimit)?.text =
+            "帧率上限：${fpsLimit}fps"
 
         // 菜单项越来越多，横屏时整条菜单会超过屏幕高度被裁掉。
         // 先量一下内容，超过可视区 72% 就固定高度，交给里面的 ScrollView 滚动。
@@ -1057,6 +1062,13 @@ class BrowserActivity : AppCompatActivity() {
         bind(R.id.menuTune) { TuneDialog.show(this) }
 
         bind(R.id.menuDesktopMode) { showBrowseModeDialog() }
+        bind(R.id.menuFpsLimit) {
+            fpsLimit = if (fpsLimit >= 60) 30 else 60
+            saveUiPrefs()
+            applyFpsLimit()
+            showStatus(if (fpsLimit >= 60) "帧率上限：60fps（立即生效）" else "帧率上限：30fps（立即生效）")
+        }
+
         bind(R.id.menuAudioToggle) {
             audioEnabled = !audioEnabled
             EmbedFlashController.audioEnabled = audioEnabled
@@ -2112,6 +2124,12 @@ class BrowserActivity : AppCompatActivity() {
     //  画面锁定 / 顶部栏自动收起 / 后台保持
     // ==================================================================
 
+    /** 0.261422：把「帧率上限」写进原生渲染间隔旋钮（0 = 不限制）。 */
+    private fun applyFpsLimit() {
+        val interval = if (fpsLimit >= 60) 0 else (1000 / fpsLimit)
+        runCatching { EmbedFlashController.nativeTuneSet("render.min.interval", interval) }
+    }
+
     private fun loadUiPrefs() {
         val sp = getSharedPreferences("sxdffle", MODE_PRIVATE)
         keepAlive = sp.getBoolean("keep_alive", false)
@@ -2124,6 +2142,7 @@ class BrowserActivity : AppCompatActivity() {
         deleteConfirm = sp.getBoolean(KEY_BM_CONFIRM, true)
         debugMode = sp.getBoolean("debug_mode", false)
         audioEnabled = sp.getBoolean("audio_enabled", true)
+        fpsLimit = sp.getInt("fps_limit", 60)
         externalEnabled = sp.getBoolean("external_enabled", true)
         // 原生侧在启动会话时读这两个静态量
         EmbedFlashController.audioEnabled = audioEnabled
@@ -2143,6 +2162,7 @@ class BrowserActivity : AppCompatActivity() {
             .putBoolean("desktop_mode", desktopMode)
             .putBoolean("debug_mode", debugMode)
             .putBoolean("audio_enabled", audioEnabled)
+            .putInt("fps_limit", fpsLimit)
             .putBoolean("external_enabled", externalEnabled)
             .apply()
     }

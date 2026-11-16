@@ -99,6 +99,21 @@ impl SwapChainTarget {
             // No surface (rendering to texture), default to linear RBGA.
             .unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
 
+        // 0.261425：**呈现模式实验**。
+        //
+        // 424 帧分解：render 13.2ms，其中「提交」占 22.4（含 vsync 等待）。
+        // Fifo 会让 submit 阻塞到下一垂直同步，主循环被拖成 24fps 时每帧白等一次。
+        // Mailbox 允许渲染先行、不阻塞主循环（驱动不支持时回落 Fifo）。
+        let present_mode = if capabilities
+            .present_modes
+            .contains(&wgpu::PresentMode::Mailbox)
+        {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+        tracing::info!("SXDffle: surface present_mode = {:?}", present_mode);
+
         let linear_format = remove_srgb(format);
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -106,7 +121,7 @@ impl SwapChainTarget {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width,
             height,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             desired_maximum_frame_latency: 2,
             alpha_mode: capabilities.alpha_modes[0],
             view_formats: if linear_format == format {

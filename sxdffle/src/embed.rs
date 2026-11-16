@@ -635,6 +635,25 @@ fn ensure_mem_monitor() {
                     tick += 1;
                     // SXDffle 0.261161：间隔从写死的 40 tick 改成旋钮（500ms/tick）。
                     // 0.261322：固定 madvise 复检节奏（删 io.repurge 旋钮）。
+                    // 0.261421：**每 3 秒回收一次 raw 文件页**（原来 150 秒）。
+                    //
+                    // 420 战斗日志：raw 映射峰值 541~621MB，全是读回后重新驻留的文件页。
+                    // 这些页可丢弃（DONTNEED 后下次访问从闪存重读），实测重放 361 次共 48ms；
+                    // 改成 3 秒一次、文件页 >120MB 触发，把战斗期文件页压在低位。
+                    if tick % 6 == 0 {
+                        let (_a, file_mb) = rss_anon_file_mb().unwrap_or((0, 0));
+                        if file_mb > 120 {
+                            let (rn, rb) = ruffle_common::swf_store::repurge_raw();
+                            if rn > 0 {
+                                log::info!(
+                                    "SXDffle embed: raw 页回收 {} 份/{}MB（文件页 {}MB）",
+                                    rn,
+                                    rb / (1024 * 1024),
+                                    file_mb
+                                );
+                            }
+                        }
+                    }
                     let repurge_ticks = 300u64;
                     if tick % repurge_ticks == 0 && mb > 800 {
                         // SXDffle 0.261153：落盘 raw 的页会在重放时被读回 RSS，

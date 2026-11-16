@@ -116,6 +116,11 @@
             android:text="调试功能：关" />
 
         <TextView
+            android:id="@+id/menuFpsLimit"
+            style="@style/SxdffleMenuItem"
+            android:text="帧率上限：60fps" />
+
+        <TextView
             android:id="@+id/menuAudioToggle"
             style="@style/SxdffleMenuItem"
             android:text="音频：开" />

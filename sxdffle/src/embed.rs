@@ -3318,14 +3318,14 @@ fn render_thread(
                                 }
                                 let before = rss_mb();
                                 let t0 = std::time::Instant::now();
-                                let mut evicted = (0usize, 0usize);
-                                if let Ok(mut p) = player.try_lock() {
-                                    evicted = p.evict_all_windows();
-                                    let _ = p.force_full_gc();
-                                }
+                                // 427：这里已经有 pl（本线程持有的 player 锁），不能用 try_lock ——
+                                // 战斗中渲染线程频繁持锁，try_lock 基本拿不到（426 实战一条日志都没有）。
+                                // 也不在这里做 force_full_gc：全量 mark/sweep 几百毫秒会造成可见卡顿，
+                                // 窗口丢掉后普通 GC 会自然回收。
+                                let evicted = pl.evict_all_windows();
                                 let cost = t0.elapsed().as_millis();
                                 let after = rss_mb();
-                                if evicted.1 > 0 || before != after {
+                                if true {
                                     log::warn!(
                                         "SXDffle embed: 高压回收 丢窗口 {} 部/{}MB · RSS {}MB → {}MB（{}ms）",
                                         evicted.0,

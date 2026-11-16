@@ -3292,6 +3292,52 @@ fn render_thread(
                             unsafe { libmimalloc_sys::mi_collect(true) };
                         }
                     }
+                    // 0.261426：**高压力下的主动回收**（战斗峰值实验）。
+                    //
+                    // 425 战斗峰值 4,164MB = kgsl 1,450 + rw-p 1,170 + mimalloc 983 + 文件 164。
+                    // 其中 rw-p 里约 550MB 是 350 部电影的解压窗口 —— 战斗期它们都在 5 秒
+                    // 内被用过（逐出判据不触发），但同一时刻真正在画的只有少数几部。
+                    //
+                    // 这里在 RSS > 3000MB 时每 10 秒做一次「全量丢窗口 + 全量 GC」，
+                    // 用 try_lock 避免卡渲染线程；记录前后 RSS 与耗时，用数据判断
+                    // 这刀能砍多少、代价多大。
+                    {
+                        static LAST_FORCE: std::sync::Mutex<Option<std::time::Instant>> =
+                            std::sync::Mutex::new(None);
+                        if rss_now > 3000 {
+                            let due = match LAST_FORCE.lock() {
+                                Ok(g) => match *g {
+                                    Some(t) => t.elapsed() >= std::time::Duration::from_secs(10),
+                                    None => true,
+                                },
+                                Err(_) => true,
+                            };
+                            if due {
+                                if let Ok(mut g) = LAST_FORCE.lock() {
+                                    *g = Some(std::time::Instant::now());
+                                }
+                                let before = rss_mb();
+                                let t0 = std::time::Instant::now();
+                                let mut evicted = (0usize, 0usize);
+                                if let Ok(mut p) = player.try_lock() {
+                                    evicted = p.evict_all_windows();
+                                    let _ = p.force_full_gc();
+                                }
+                                let cost = t0.elapsed().as_millis();
+                                let after = rss_mb();
+                                if evicted.1 > 0 || before != after {
+                                    log::warn!(
+                                        "SXDffle embed: 高压回收 丢窗口 {} 部/{}MB · RSS {}MB → {}MB（{}ms）",
+                                        evicted.0,
+                                        evicted.1 / (1024 * 1024),
+                                        before,
+                                        after,
+                                        cost
+                                    );
+                                }
+                            }
+                        }
+                    }
                     // SXDffle 0.261158：idle 判据失效时的兜底全量逐出。
                     //
                     // 实测 20:41:52 之后 `逐出解压窗口` 再没出现过，而 RSS 一直

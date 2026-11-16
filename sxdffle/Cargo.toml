@@ -30,6 +30,8 @@ mimalloc = "0.1"
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
 # 0.261416 实验：jemalloc 作为可选分配器（A/B 对比 mimalloc 的废弃页问题）
 tikv-jemallocator = { version = "0.6", optional = true }
+# 0.261428：CPU 光栅化后端（fork）
+ruffle_render_cpu = { path = "../ruffle-mod/render/cpu", optional = true }
 android-activity = { version = "0.6.1", features = ["game-activity"] }
 android_logger = "0.15.1"
 
@@ -86,6 +88,8 @@ mimalloc_v2 = ["libmimalloc-sys/v2"]
 alloc_jemalloc = ["dep:tikv-jemallocator"]
 # 0.261418：用系统分配器（Android = scudo）做 A/B
 alloc_system = []
+# 0.261428：CPU 光栅化渲染 fork（vello_cpu）
+cpu_renderer = ["dep:ruffle_render_cpu"]
 
 # ---- 离线补丁：把 Ruffle 的 git 依赖重定向到本地副本 ----
 # 上游使用 git = "https://github.com/ruffle-rs/*"，在无法访问 github.com 的

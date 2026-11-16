@@ -165,12 +165,30 @@ extern "C" {
     /// 提交，而 SWF 原生只有 1250×650（81 万像素）。
     /// 改成 1156×650（按源缩放 s=0.722）后填充量少 48%，且几何 UV 已归一化，
     /// 画面只是等比缩小到窗口 —— 这正是 09 号文档 A 方案的落地。
+    /// CPU 渲染 fork：直接把 RGB 缓冲写进窗口。
+    fn ANativeWindow_lock(
+        window: *mut c_void,
+        buffer: *mut ANativeWindowBuffer,
+        dirty: *mut core::ffi::c_void,
+    ) -> i32;
+    fn ANativeWindow_unlockAndPost(window: *mut c_void) -> i32;
     fn ANativeWindow_setBuffersGeometry(
         window: *mut c_void,
         width: i32,
         height: i32,
         format: i32,
     ) -> i32;
+}
+
+/// `ANativeWindow_lock` 用的缓冲描述（与 NDK `ANativeWindow_Buffer` 同布局）。
+#[repr(C)]
+pub struct ANativeWindowBuffer {
+    pub width: i32,
+    pub height: i32,
+    pub stride: i32,
+    pub format: i32,
+    pub bits: *mut core::ffi::c_void,
+    pub reserved: [u32; 6],
 }
 
 /// 对 `ANativeWindow*` 的 RAII 包装。
@@ -1476,6 +1494,12 @@ impl AndroidSurfaceWindow {
     }
 }
 
+impl AndroidSurfaceWindow {
+    /// 原始 `ANativeWindow*`（CPU 呈现路径用）。
+    pub(crate) fn raw(&self) -> *mut core::ffi::c_void {
+        self.0.as_ptr()
+    }
+}
 impl Drop for AndroidSurfaceWindow {
     fn drop(&mut self) {
         unsafe { ANativeWindow_release(self.0.as_ptr()) }
@@ -1995,6 +2019,49 @@ fn configure_mimalloc() {
     }
 }
 
+/// CPU 渲染 fork：把 CPU 帧缓冲拷进 ANativeWindow。
+///
+/// 走 `ANativeWindow_lock` 而不是 EGL/Vulkan —— 这正是 Flash 的呈现路径。
+#[cfg(feature = "cpu_renderer")]
+fn present_cpu_frame(window: *mut core::ffi::c_void, backend: &ruffle_render_cpu::CpuRenderBackend) {
+    let (fw, fh) = backend.frame_size();
+    if fw == 0 || fh == 0 {
+        return;
+    }
+    let mut buf = ANativeWindowBuffer {
+        width: 0,
+        height: 0,
+        stride: 0,
+        format: 0,
+        bits: core::ptr::null_mut(),
+        reserved: [0; 6],
+    };
+    let rc = unsafe { ANativeWindow_lock(window, &mut buf, core::ptr::null_mut()) };
+    if rc != 0 || buf.bits.is_null() {
+        return;
+    }
+    // 窗口缓冲尺寸与帧尺寸不一致时，直接按窗口 stride 逐行拷（裁切/留边）。
+    let copy_w = (buf.width.min(fw as i32)).max(0) as usize;
+    let copy_h = (buf.height.min(fh as i32)).max(0) as usize;
+    if copy_w > 0 && copy_h > 0 {
+        let src = backend.frame_data();
+        let stride = buf.stride.max(0) as usize;
+        let dst_base = buf.bits as *mut u8;
+        for y in 0..copy_h {
+            let src_row = &src[y * fw as usize..y * fw as usize + copy_w];
+            let dst_row = unsafe { dst_base.add(y * stride * 4) } as *mut u8;
+            for (x, px) in src_row.iter().enumerate() {
+                unsafe {
+                    *dst_row.add(x * 4) = px.r;
+                    *dst_row.add(x * 4 + 1) = px.g;
+                    *dst_row.add(x * 4 + 2) = px.b;
+                    *dst_row.add(x * 4 + 3) = px.a;
+                }
+            }
+        }
+    }
+    unsafe { ANativeWindow_unlockAndPost(window) };
+}
 pub fn start(config: EmbedConfig, window: AndroidSurfaceWindow) -> Box<EmbedSession> {
     install_panic_logger();
     ensure_mem_monitor();
@@ -2110,6 +2177,7 @@ fn render_thread(
     // 填充量少 48%，画面等比缩放显示 —— 与 09 号文档的 A 方案一致。
     //
     // 只在「窗口比源大」时才生效；失败不影响启动。
+    #[cfg(not(feature = "cpu_renderer"))]
     {
         let src_w = width as f64;
         let src_h = height as f64;
@@ -2130,6 +2198,15 @@ fn render_thread(
             );
         }
     }
+    // CPU fork：窗口缓冲直接设成帧尺寸（不做源缩放），呈现时 1:1 拷贝。
+    #[cfg(feature = "cpu_renderer")]
+    {
+        let bw = width.max(1) as i32;
+        let bh = height.max(1) as i32;
+        let rc = window.set_buffer_geometry(bw, bh);
+        log::info!("SXDffle embed: CPU 后端窗口缓冲 {}x{}（rc={}）", bw, bh, rc);
+    }
+    #[cfg(not(feature = "cpu_renderer"))]
     let mut renderer = unsafe {
         WgpuRenderBackend::<SwapChainTarget>::for_window_unsafe(
             wgpu::SurfaceTargetUnsafe::RawHandle {
@@ -2143,6 +2220,9 @@ fn render_thread(
         )
     }
     .map_err(|e| format!("创建 wgpu surface 失败: {e}"))?;
+    #[cfg(feature = "cpu_renderer")]
+    let mut renderer = ruffle_render_cpu::CpuRenderBackend::new(width, height);
+
 
     log::info!(
         "SXDffle embed: wgpu surface 就绪 (ANativeWindow {}x{})",
@@ -2610,6 +2690,17 @@ fn render_thread(
                 let _sxd_tag = ruffle_core::alloc_tag::Guard::new(4);
                 p.render();
                 drop(_sxd_tag);
+                // CPU fork：渲染完成后把帧缓冲写进窗口（Flash 的呈现路径）。
+                #[cfg(feature = "cpu_renderer")]
+                {
+                    if let Some(cpu) = <dyn Any>::downcast_mut::<ruffle_render_cpu::CpuRenderBackend>(
+                        p.renderer_mut(),
+                    ) {
+                        if let Some(w) = window.as_ref() {
+                            present_cpu_frame(w.raw(), cpu);
+                        }
+                    }
+                }
                 let render_us = t1.elapsed().as_micros() as u64;
                 last_render_us = render_us;
                 RENDER_US_TOTAL.fetch_add(render_us, Ordering::Relaxed);
@@ -5657,6 +5748,7 @@ fn handle_msg(
 
             // 重建 swapchain：Android 的 Surface 在尺寸变化后，旧的 EGLSurface 已失效，
             // 必须重新创建，否则 present 会静默失败（画面冻结在旧帧）。
+            #[cfg(not(feature = "cpu_renderer"))]
             if let Some(renderer) = <dyn Any>::downcast_mut::<WgpuRenderBackend<SwapChainTarget>>(
                 p.renderer_mut(),
             ) {
@@ -5699,6 +5791,7 @@ fn handle_msg(
             *window = Some(new_window);
 
             let mut p = player.lock().unwrap();
+            #[cfg(not(feature = "cpu_renderer"))]
             if let Some(renderer) =
                 <dyn Any>::downcast_mut::<WgpuRenderBackend<SwapChainTarget>>(p.renderer_mut())
             {

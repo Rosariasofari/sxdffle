@@ -2239,6 +2239,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "log",
  "peniko",
+ "png",
  "skrifa",
  "smallvec",
  "vello_common",
@@ -2882,8 +2883,6 @@ dependencies = [
 [[package]]
 name = "jpeg-decoder"
 version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
 
 [[package]]
 name = "jpegxr"
@@ -4001,6 +4000,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ordered-channel"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95be4d57809897b5a7539fc15a7dfe0e84141bc3dfaa2e9b1b27caa90acf61ab"
+dependencies = [
+ "crossbeam-channel",
+]
+
+[[package]]
 name = "ordered-float"
 version = "5.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4750,6 +4758,7 @@ dependencies = [
  "fnv",
  "gc-arena",
  "hashbrown 0.17.1",
+ "memmap2",
  "quick-xml",
  "regress",
  "ruffle_macros",
@@ -4895,6 +4904,7 @@ dependencies = [
  "futures-lite",
  "macro_rules_attribute",
  "reqwest",
+ "ruffle_common",
  "ruffle_core",
  "ruffle_render",
  "tempfile",
@@ -4995,6 +5005,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruffle_render_cpu"
+version = "0.7.1"
+dependencies = [
+ "fnv",
+ "ruffle_render",
+ "ruffle_wstr",
+ "swf 0.3.0",
+ "tracing",
+ "vello_cpu",
+]
+
+[[package]]
 name = "ruffle_render_webgl"
 version = "0.7.1"
 dependencies = [
@@ -5025,6 +5047,7 @@ dependencies = [
  "naga-agal",
  "naga-pixelbender",
  "profiling",
+ "ruffle_common",
  "ruffle_render",
  "smallvec",
  "swf 0.3.0",
@@ -6622,6 +6645,7 @@ dependencies = [
  "guillotiere",
  "log",
  "peniko",
+ "png",
  "smallvec",
  "thiserror 2.0.18",
 ]
@@ -6633,8 +6657,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac7349e1f55f6b801c7c277958df4ea53e7f20f21e8014910ad888b2ecda93ea"
 dependencies = [
  "bytemuck",
+ "crossbeam-channel",
  "glifo",
  "hashbrown 0.17.1",
+ "ordered-channel",
+ "png",
+ "rayon",
+ "thread_local",
  "vello_common",
 ]
 

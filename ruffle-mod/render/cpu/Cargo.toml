@@ -1,0 +1,20 @@
+[package]
+name = "ruffle_render_cpu"
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+version.workspace = true
+description = "SXDffle CPU (software) render backend built on vello_cpu"
+
+[lints]
+workspace = true
+
+[dependencies]
+ruffle_render = { path = ".." }
+ruffle_wstr = { path = "../../wstr" }
+swf = { path = "../../swf" }
+tracing = { workspace = true }
+vello_cpu = { version = "0.1", features = ["multithreading"] }
+fnv = { workspace = true }

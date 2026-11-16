@@ -52,6 +52,8 @@ impl BitmapHandleImpl for CpuBitmapHandle {}
 /// 形状句柄：M1 阶段只保存原始网格，光栅化在 M1.1 实现。
 pub struct CpuShapeHandle {
     pub mesh: Mesh,
+    /// draw 里引用的位图（字形图集 / 图案填充），注册形状时一次性解析成 CPU 像素。
+    pub pixmaps: FnvHashMap<u16, Arc<Pixmap>>,
 }
 
 impl std::fmt::Debug for CpuShapeHandle {
@@ -195,8 +197,47 @@ impl CpuRenderBackend {
         self.ctx.set_transform(to_affine(&transform.matrix));
         for draw in &h.mesh.draws {
             let _ = &draw.draw_type;
-            if matches!(draw.draw_type, DrawType::Bitmap(_)) {
-                // M1.3：位图填充（图案/纹理）暂跳过。
+            if let DrawType::Bitmap(bitmap) = &draw.draw_type {
+                // 0.261434：位图填充（字形图集 / 图案）。同一位图的所有三角形合并成一条路径，
+                // 一次填充 —— 文字通常由几十个三角形组成，逐个填会慢很多。
+                let Some(pixmap) = h.pixmaps.get(&bitmap.bitmap_id).cloned() else {
+                    continue;
+                };
+                let mut path = BezPath::new();
+                for tri in draw.indices.chunks_exact(3) {
+                    let (Some(a), Some(b), Some(c)) = (
+                        draw.vertices.get(tri[0] as usize),
+                        draw.vertices.get(tri[1] as usize),
+                        draw.vertices.get(tri[2] as usize),
+                    ) else {
+                        continue;
+                    };
+                    path.move_to((a.x as f64, a.y as f64));
+                    path.line_to((b.x as f64, b.y as f64));
+                    path.line_to((c.x as f64, c.y as f64));
+                    path.close_path();
+                }
+                let quality = if bitmap.is_smoothed { ImageQuality::Medium } else { ImageQuality::Low };
+                self.ctx.set_paint(Image {
+                    image: ImageSource::Pixmap(pixmap),
+                    sampler: ImageSampler {
+                        x_extend: vello_cpu::peniko::Extend::Pad,
+                        y_extend: vello_cpu::peniko::Extend::Pad,
+                        quality,
+                        alpha: 1.0,
+                    },
+                });
+                let m = &bitmap.matrix;
+                self.ctx.set_paint_transform(Affine::new([
+                    m[0][0] as f64,
+                    m[0][1] as f64,
+                    m[1][0] as f64,
+                    m[1][1] as f64,
+                    m[0][2] as f64,
+                    m[1][2] as f64,
+                ]));
+                self.ctx.fill_path(&path);
+                self.ctx.reset_paint_transform();
                 continue;
             }
             let mut groups: FnvHashMap<(u8, u8, u8, u8), BezPath> = FnvHashMap::default();
@@ -271,7 +312,25 @@ impl RenderBackend for CpuRenderBackend {
     fn register_shape(&mut self, shape: DistilledShape, bitmap_source: &dyn BitmapSource) -> ShapeHandle {
         let mut tess = ShapeTessellator::new();
         let mesh = tess.tessellate_shape(shape, bitmap_source);
-        ShapeHandle(Arc::new(CpuShapeHandle { mesh }))
+        // 0.261434：把 DrawType::Bitmap 引用的位图提前解析成 CPU 像素，
+        // 否则字形图集/图案填充在绘制时拿不到（UI 文字缺失就是这个原因）。
+        let mut ids: Vec<u16> = Vec::new();
+        for draw in &mesh.draws {
+            if let DrawType::Bitmap(bitmap) = &draw.draw_type {
+                if !ids.contains(&bitmap.bitmap_id) {
+                    ids.push(bitmap.bitmap_id);
+                }
+            }
+        }
+        let mut pixmaps = FnvHashMap::default();
+        for id in ids {
+            if let Some(handle) = bitmap_source.bitmap_handle(id, self) {
+                if let Some(pm) = handle_pixmap(&handle) {
+                    pixmaps.insert(id, pm);
+                }
+            }
+        }
+        ShapeHandle(Arc::new(CpuShapeHandle { mesh, pixmaps }))
     }
 
     fn render_offscreen(

@@ -87,3 +87,13 @@
 1. render 建命令 9.3ms/帧 → 合批/静态缓存
 2. AS3 解释器性能（与 Flash JIT 的本质差距，短期无解）
 3. CPU 光栅 fork：M0 已完成（tools/cpu-bench），30fps 预算下可行
+
+## 2026-11-17 凌晨（CPU fork M1 起步）
+
+- 新增 `ruffle-mod/render/cpu`（vello_cpu），sxdffle 以 `--features cpu_renderer` 切换
+- 呈现：`ANativeWindow_lock` + 强制 `WINDOW_FORMAT_RGBA_8888`（fmt=4 是 RGB_888，按 4 字节写会 SIGSEGV）
+- 真机首帧成功；`纹理流 累计建 0 张 · kgsl 0MB` —— GPU 路径彻底移除
+- Shape：`ShapeTessellator` 三角化 + 按颜色合并 BezPath 填充；`DrawType::Bitmap` 已在注册时解析成 CPU 像素
+- 当前画面上：位图正确、部分形状（进度条）出现；**文字仍缺**（下一步查 glyph 绘制路径）
+- 未做：遮罩（PushMask/ActivateMask）、滤镜、GPU 专用日志的 cfg 清理
+- 版本：`v261432-cpu-firstframe`、0.261434-cpu-dev

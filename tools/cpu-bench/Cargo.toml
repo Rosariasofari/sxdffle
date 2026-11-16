@@ -1,0 +1,11 @@
+[package]
+name = "cpu-bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+vello_cpu = { version = "0.1", features = ["multithreading"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

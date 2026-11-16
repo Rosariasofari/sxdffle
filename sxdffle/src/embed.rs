@@ -1488,6 +1488,12 @@ impl AndroidSurfaceWindow {
     /// 0.261232：把窗口缓冲几何改成**指定尺寸**（0 = 恢复默认/跟随 Surface）。
     ///
     /// 返回值是 NDK 的 `int32_t`：0 成功；负数失败（此时保持原样，不影响启动）。
+    /// 0.261432：指定像素格式（1 = RGBA_8888）。CPU 呈现必须显式要 RGBA_8888，
+    /// 否则系统可能给 RGB_888（3 字节/像素），按 4 字节写会越界（实测 SIGSEGV）。
+    fn set_buffer_geometry_fmt(&self, w: i32, h: i32, format: i32) -> i32 {
+        unsafe { ANativeWindow_setBuffersGeometry(self.0.as_ptr(), w, h, format) }
+    }
+
     fn set_buffer_geometry(&self, w: i32, h: i32) -> i32 {
         // format 0 = 由系统按 Surface 决定（RGBA_8888 通常即 1，但 0 更安全）。
         unsafe { ANativeWindow_setBuffersGeometry(self.0.as_ptr(), w, h, 0) }
@@ -2024,6 +2030,8 @@ fn configure_mimalloc() {
 /// 走 `ANativeWindow_lock` 而不是 EGL/Vulkan —— 这正是 Flash 的呈现路径。
 #[cfg(feature = "cpu_renderer")]
 fn present_cpu_frame(window: *mut core::ffi::c_void, backend: &ruffle_render_cpu::CpuRenderBackend) {
+    // 0.261431：呈现路径加固 —— 先只信任明确的 RGBA8888 缓冲。
+    static PRESENT_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let (fw, fh) = backend.frame_size();
     if fw == 0 || fh == 0 {
         return;
@@ -2037,7 +2045,22 @@ fn present_cpu_frame(window: *mut core::ffi::c_void, backend: &ruffle_render_cpu
         reserved: [0; 6],
     };
     let rc = unsafe { ANativeWindow_lock(window, &mut buf, core::ptr::null_mut()) };
+    if PRESENT_LOGGED.fetch_add(1, Ordering::Relaxed) < 3 {
+        log::info!(
+            "SXDffle embed: CPU 呈现 lock rc={} buf={}x{} stride={} fmt={}",
+            rc,
+            buf.width,
+            buf.height,
+            buf.stride,
+            buf.format
+        );
+    }
     if rc != 0 || buf.bits.is_null() {
+        return;
+    }
+    // 只处理 RGBA8888（1）；其它格式放弃这一帧，避免越界写。
+    if (buf.format != 1 && buf.format != 2) || buf.stride < buf.width || buf.width <= 0 || buf.height <= 0 {
+        unsafe { ANativeWindow_unlockAndPost(window) };
         return;
     }
     // 窗口缓冲尺寸与帧尺寸不一致时，直接按窗口 stride 逐行拷（裁切/留边）。
@@ -2203,8 +2226,8 @@ fn render_thread(
     {
         let bw = width.max(1) as i32;
         let bh = height.max(1) as i32;
-        let rc = window.set_buffer_geometry(bw, bh);
-        log::info!("SXDffle embed: CPU 后端窗口缓冲 {}x{}（rc={}）", bw, bh, rc);
+        let rc = window.set_buffer_geometry_fmt(bw, bh, 1); // 1 = WINDOW_FORMAT_RGBA_8888
+        log::info!("SXDffle embed: CPU 后端窗口缓冲 {}x{} RGBA8888（rc={}）", bw, bh, rc);
     }
     #[cfg(not(feature = "cpu_renderer"))]
     let mut renderer = unsafe {

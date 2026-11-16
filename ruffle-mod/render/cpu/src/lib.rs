@@ -310,3 +310,54 @@ impl RenderBackend for CpuRenderBackend {
         Ok(())
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ruffle_render::bitmap::Bitmap;
+
+    fn rect_list() -> CommandList {
+        let mut cl = CommandList::new();
+        cl.commands.push(Command::DrawRect {
+            color: swf::Color::from_rgba(0x00FF00FF),
+            matrix: Matrix::scale(8.0, 8.0),
+        });
+        cl
+    }
+
+    #[test]
+    fn draws_rect() {
+        let mut backend = CpuRenderBackend::new(16, 16);
+        let clear = swf::Color::from_rgba(0x000000FF);
+        backend.submit_frame(clear, rect_list(), vec![]);
+        let px = backend.frame_data()[4 * 4 + 4]; // 中心像素（避开边缘 AA）
+        assert!(px.g > 200, "expected green pixel, got {:?}", px);
+    }
+
+    #[test]
+    fn draws_bitmap() {
+        let mut backend = CpuRenderBackend::new(8, 8);
+        // 2x2 纯红位图（premultiplied RGBA）
+        let data = vec![255u8, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255];
+        let bitmap = Bitmap::new(2, 2, BitmapFormat::Rgba, data);
+        let handle = backend.register_bitmap(bitmap).expect("register");
+        let mut cl = CommandList::new();
+        cl.commands.push(Command::RenderBitmap {
+            bitmap: handle,
+            transform: Transform {
+                matrix: Matrix::scale(4.0, 4.0),
+                ..Default::default()
+            },
+            smoothing: false,
+            pixel_snapping: ruffle_render::bitmap::PixelSnapping::Never,
+            region: PixelRegion {
+                x_min: 0,
+                y_min: 0,
+                x_max: 2,
+                y_max: 2,
+            },
+        });
+        backend.submit_frame(swf::Color::from_rgba(0x000000FF), cl, vec![]);
+        let px = backend.frame_data()[0];
+        assert!(px.r > 200, "expected red pixel, got {:?}", px);
+    }
+}

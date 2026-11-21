@@ -14,10 +14,13 @@ val abiFilterList = ((localProperties["ABI_FILTERS"] ?: properties["ABI_FILTERS"
 val abiCodes = mapOf("armeabi-v7a" to 1, "arm64-v8a" to 2, "x86" to 3, "x86_64" to 4)
 
 // 内部测试签名（三个分支共用同一把 key，便于覆盖安装与统一分发）
+// 0.261435：CPU fork 用独立 applicationId + 独立签名，避免与 GPU 版互相覆盖。
+val keystorePropsFile = (properties["sxdKeystoreProps"] as? String) ?: "keystore.properties"
 val keystoreProps = Properties().apply {
-    val f = rootProject.file("keystore.properties")
+    val f = rootProject.file(keystorePropsFile)
     if (f.exists()) f.inputStream().use { load(it) }
 }
+val sxdAppId = (properties["sxdAppId"] as? String) ?: "com.sxd.sxdffle.dev"
 
 plugins {
     alias(libs.plugins.androidApplication)
@@ -31,11 +34,11 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.sxd.sxdffle.dev"
+        applicationId = sxdAppId
         minSdk = 26
         targetSdk = 35
-        versionCode = 261434
-        versionName = "0.261434-cpu-dev"
+        versionCode = 261435
+        versionName = "0.261435-cpu-dev"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

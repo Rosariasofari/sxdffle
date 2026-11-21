@@ -123,6 +123,16 @@ class BrowserActivity : AppCompatActivity() {
     /** 0.261262：从任意帧的请求里观测到的游戏入口页（login_api）。 */
     @Volatile private var pendingEntryUrl: String? = null
 
+    /**
+     * 0.261436：**用户主动退出后不再自动接管游戏**。
+     *
+     * 之前返回键走 WebView 历史后退 → 退回入口页 → 页面 JS/定时器又检测到 Flash，
+     * 于是「退出」变成了「重新加载游戏」。这里加一个闩：
+     *   - 返回键退出、菜单里关闭内嵌 → 置 true，并清掉入口页记录；
+     *   - 用户主动点链接（shouldOverrideUrlLoading）或点菜单里重新进入 → 置 false。
+     */
+    @Volatile private var autoEmbedSuppressed = false
+
     /** 0.261263：**在 UI 线程缓存的 UA**。
      *  `webView.settings` 只能在 UI 线程访问；后台线程读它会抛异常，
      *  这就是「入口页兜底：抓取失败」真正的原因（10ms 就失败）。 */
@@ -357,6 +367,24 @@ class BrowserActivity : AppCompatActivity() {
                 // 返回分两级，不再有"先关内嵌"这一步：
                 //   ① 导航栏收起 → 第一次返回只把栏唤出来（防止全屏游戏里一按就退）
                 //   ② 栏已经显示 → 直接回上一页（短时间内的第二次返回自然落到这里）
+                // 0.261437：**先判游戏场景**——在游戏/入口页按返回 = 立刻退出，
+                // 不再经过「先唤出顶部栏」这一级（否则用户要按两次，第一次看起来像没反应）。
+                // 也不再走 WebView 历史后退：退到入口页会被页面 JS/定时器重新接管，
+                // 表现就是「点了退出又自动把游戏加载回来」。
+                val url = webView.url ?: ""
+                val inGame = embedView != null ||
+                    url.contains("login_api", true) ||
+                    url.contains("zhizhuyx", true) ||
+                    url.contains("3fangyuan", true)
+                if (inGame) {
+                    autoEmbedSuppressed = true
+                    pendingEntryUrl = null
+                    closeEmbedded()
+                    isEnabled = false
+                    logToFile("返回键退出（游戏场景）: " + url)
+                    finishAndRemoveTask()
+                    return
+                }
                 if (toolbarCollapsed) {
                     setToolbarExpanded(true)
                     showStatus("顶部栏已唤出 · 再返回一次可回上一页")
@@ -534,6 +562,11 @@ class BrowserActivity : AppCompatActivity() {
             ): Boolean {
                 val u = request?.url?.toString() ?: return false
                 Log.i(TAG, "导航请求: $u")
+                // 0.261436：用户主动点链接 = 想要重新进入，解除压制。
+                if (autoEmbedSuppressed) {
+                    autoEmbedSuppressed = false
+                    logToFile("用户主动导航，解除自动内嵌压制: $u")
+                }
                 // 直接指向 .swf 的链接 → 立刻交给原生引擎
                 if (u.contains(".swf", ignoreCase = true)) {
                     openWithFlashEngine(u, view?.url ?: u, 0, 0, "")
@@ -1111,6 +1144,7 @@ class BrowserActivity : AppCompatActivity() {
             showStatus(if (autoHideToolbar) "顶部栏 3 秒后自动收起（下拉唤出）" else "顶部栏常驻显示")
         }
         bind(R.id.menuFullscreen) {
+            autoEmbedSuppressed = false
             if (embedView != null) {
                 // 从内嵌切全屏：参数用当前会话的
                 openWithFlashEngine(embedSwfUrl, embedPageUrl, embedRectW, embedRectH, embedVars)
@@ -1126,7 +1160,12 @@ class BrowserActivity : AppCompatActivity() {
         bind(R.id.menuEmbedReset) { withEmbed("复位") { it.resetTransform() } }
         bind(R.id.menuEmbedClose) {
             if (embedView == null) showStatus("当前没有内嵌播放")
-            else { closeEmbedded(); showStatus("内嵌播放已关闭") }
+            else {
+                autoEmbedSuppressed = true
+                pendingEntryUrl = null
+                closeEmbedded()
+                showStatus("内嵌播放已关闭（返回键可退出）")
+            }
         }
         bind(R.id.menuCopyLogin) { copyLoginState() }
         bind(R.id.menuShowToolbar) { setToolbarExpanded(true) }
@@ -1312,7 +1351,11 @@ class BrowserActivity : AppCompatActivity() {
             h: Int,
             flashVars: String,
             inFrame: Int
-        ) {
+        ) {            // 0.261436：用户已主动退出（返回键/关闭内嵌）→ 页面 JS 再上报也不接管。
+            if (autoEmbedSuppressed) {
+                return
+            }
+
             runOnUiThread { openFlashContent(url, pageUrl, x, y, w, h, flashVars, inFrame == 1) }
         }
 
@@ -1378,7 +1421,12 @@ class BrowserActivity : AppCompatActivity() {
         h: Int,
         flashVars: String,
         inFrame: Boolean = false
-    ) {
+    ) {        // 0.261436：用户主动退出后，页面/定时器再触发也不接管。
+        if (autoEmbedSuppressed) {
+            logToFile("自动内嵌已抑制，忽略: " + swfUrl)
+            return
+        }
+
         // 0.261247：**协议对齐（http/https）**。
         //
         // 起因：蜘蛛游戏平台的「开始游戏」是 `start.swf`（300×110），

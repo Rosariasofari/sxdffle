@@ -174,6 +174,8 @@ pub struct DrawStats {
     pub alpha_mask: u32,
     pub mask_depth: u32,
     pub white_in_mask: u32,
+    pub black_rect: u32,
+    pub black_samples: Vec<String>,
     pub samples: Vec<String>,
 }
 
@@ -367,6 +369,16 @@ impl CpuRenderBackend {
                 Command::RenderShape { .. } => s.shape += 1,
                 Command::DrawRect { color, matrix } => {
                     s.rect += 1;
+                    if color.r <= 16 && color.g <= 16 && color.b <= 16 && color.a >= 128 {
+                        s.black_rect += 1;
+                        if s.black_samples.len() < 4 && s.mask_depth == 0 {
+                            let m = matrix;
+                            s.black_samples.push(format!(
+                                "({:.0},{:.0} {:.0}x{:.0} a{})",
+                                m.tx.to_pixels(), m.ty.to_pixels(), m.a, m.d, color.a
+                            ));
+                        }
+                    }
                     if color.r >= 240 && color.g >= 240 && color.b >= 240 && color.a >= 200 {
                         s.white_rect += 1;
                         if s.mask_depth > 0 {
@@ -397,6 +409,14 @@ impl CpuRenderBackend {
         }
     }
     fn run_commands(&self, ctx: &mut RenderContext, commands: &CommandList) {
+        // 0.261462: 恢复 scrollRect 的矩形裁剪。
+        //
+        // 0.1 的 vello 在 clip_path + 多线程下会 panic，所以之前只能「丢弃遮罩矩形」；
+        // 升到 0.4 后已稳定（0 panic / 983 帧），这里重新开启：
+        // PushMask → 收集 → ActivateMask：若全是 DrawRect，就 push_clip_path（零分配、不整屏合成）。
+        const CPU_RECT_CLIP: bool = true;
+        let mut collecting: Option<Vec<Command>> = None;
+        let mut clip_depth: usize = 0;
         // 0.261452: 遮罩用「丢弃遮罩几何」的近似策略。
         //
         // 已知事实（真机统计）：每帧 18~22 条 DrawRect(WHITE) 全部位于 PushMask…PopMask 之间，
@@ -407,6 +427,45 @@ impl CpuRenderBackend {
         // 所以现在：遮罩指令一律不画（它们本来就不该出现在画面上），内容照常画（暂不裁剪）。
         // 这样白块消失、性能回到 ~20ms；后续再按矩形做几何裁剪。
         for command in commands.commands.iter() {
+            if CPU_RECT_CLIP {
+                if let Some(buf) = collecting.as_mut() {
+                    match command {
+                        Command::ActivateMask => {
+                            let mut path = BezPath::new();
+                            let mut rect_only = true;
+                            for c in buf.iter() {
+                                if let Command::DrawRect { matrix, .. } = c {
+                                    let m = to_affine(matrix);
+                                    let pts = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+                                    for (idx, (x, y)) in pts.iter().enumerate() {
+                                        let pt = m * vello_cpu::kurbo::Point::new(*x, *y);
+                                        if idx == 0 {
+                                            path.move_to((pt.x, pt.y));
+                                        } else {
+                                            path.line_to((pt.x, pt.y));
+                                        }
+                                    }
+                                    path.close_path();
+                                } else {
+                                    rect_only = false;
+                                    break;
+                                }
+                            }
+                            if rect_only && !path.is_empty() {
+                                ctx.push_clip_path(&path);
+                                clip_depth += 1;
+                            }
+                            collecting = None;
+                            continue;
+                        }
+                        Command::PushMask | Command::PopMask => continue,
+                        other => {
+                            buf.push(other.clone());
+                            continue;
+                        }
+                    }
+                }
+            }
             match command {
                 Command::DrawRect { color, matrix } => {
                     // 纯白矩形 = 遮罩几何，丢掉。
@@ -437,10 +496,19 @@ impl CpuRenderBackend {
                 Command::RenderAlphaMask { maskee_commands, mask_commands } => {
                     self.draw_alpha_mask(ctx, maskee_commands, mask_commands);
                 }
-                Command::PushMask
-                | Command::ActivateMask
-                | Command::DeactivateMask
-                | Command::PopMask => {}
+                Command::PushMask => {
+                    if CPU_RECT_CLIP {
+                        collecting = Some(Vec::new());
+                    }
+                }
+                Command::ActivateMask => {}
+                Command::DeactivateMask => {
+                    if clip_depth > 0 {
+                        ctx.pop_clip();
+                        clip_depth -= 1;
+                    }
+                }
+                Command::PopMask => {}
             }
         }
     }
@@ -686,6 +754,7 @@ impl RenderBackend for CpuRenderBackend {
                     "CPU 白矩形: 遮罩内 {} · 遮罩外样本 {:?}",
                     s.white_in_mask, s.samples
                 );
+                tracing::info!("CPU 黑矩形: 数量 {} · 样本 {:?}", s.black_rect, s.black_samples);
                 tracing::info!(
                     "CPU 形状位图: 绘制 {} · 缺位图 {}",
                     SHAPE_BITMAP_DRAWS.swap(0, std::sync::atomic::Ordering::Relaxed),

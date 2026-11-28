@@ -133,6 +133,17 @@ impl ShapeHandleImpl for CpuShapeHandle {}
 pub struct CpuSyncHandle;
 impl SyncHandle for CpuSyncHandle {}
 
+#[derive(Default)]
+pub struct DrawStats {
+    pub bitmap: u32,
+    pub bitmap_missing: u32,
+    pub shape: u32,
+    pub rect: u32,
+    pub white_rect: u32,
+    pub blend: u32,
+    pub alpha_mask: u32,
+}
+
 pub struct CpuRenderBackend {
     width: u32,
     height: u32,
@@ -288,24 +299,79 @@ impl CpuRenderBackend {
         ctx.reset_transform();
     }
 
+    /// 0.261446: 诊断统计 —— 定位「白色方块」到底是缺位图、blend 还是裁剪。
+    fn scan_commands(&self, ctx: &CommandList, s: &mut DrawStats) {
+        for command in ctx.commands.iter() {
+            match command {
+                Command::RenderBitmap { bitmap, .. } => {
+                    s.bitmap += 1;
+                    if handle_pixmap(bitmap).is_none() {
+                        s.bitmap_missing += 1;
+                    }
+                }
+                Command::RenderShape { .. } => s.shape += 1,
+                Command::DrawRect { color, .. } => {
+                    s.rect += 1;
+                    if color.r >= 240 && color.g >= 240 && color.b >= 240 && color.a >= 200 {
+                        s.white_rect += 1;
+                    }
+                }
+                Command::Blend(list, _) => {
+                    s.blend += 1;
+                    self.scan_commands(list, s);
+                }
+                Command::RenderAlphaMask { maskee_commands, mask_commands } => {
+                    s.alpha_mask += 1;
+                    self.scan_commands(maskee_commands, s);
+                    self.scan_commands(mask_commands, s);
+                }
+                _ => {}
+            }
+        }
+    }
     fn run_commands(&self, ctx: &mut RenderContext, commands: &CommandList) {
-        // 0.261442: 遮罩用「先收集、ActivateMask 时栅格化成 Mask」的方式实现。
-        // Flash 的序列是 PushMask → 遮罩图形 → ActivateMask → 被遮内容 → DeactivateMask → PopMask。
-        // CPU 后端用 vello 的 push_mask_layer(Mask)，语义等价且不需要模板缓冲。
-        // 0.261443: 遮罩实现默认关闭 —— 每个遮罩都整屏栅格化一次，实测 render 203ms/帧。
-        // 保留代码待后续做成「按内容哈希缓存 Mask」。
-        const CPU_MASK_ENABLED: bool = false;
+        // 0.261447: **遮罩分两类处理**。
+        //
+        // 真机统计发现：主城每帧有 20+ 条 `DrawRect(WHITE)` —— 它们全是 scrollRect 的裁剪矩形
+        // （ruffle 用 push_mask → 画白矩形 → activate_mask → 内容 → deactivate → pop 实现裁剪）。
+        // 之前遮罩整体关闭，这些白矩形就原样画进了画面 —— 截图里的白块就是它们。
+        //
+        // 现在：矩形遮罩用 vello 的 clip 层（几乎零成本）；
+        // 遇到非矩形遮罩才退回整屏栅格化（贵，但正确）。
         let mut collecting: Option<Vec<Command>> = None;
         let mut layers = 0usize;
         for command in commands.commands.iter() {
-            if CPU_MASK_ENABLED && collecting.is_some() {
-                let buf = collecting.as_mut().unwrap();
+            if let Some(buf) = collecting.as_mut() {
                 match command {
                     Command::ActivateMask => {
-                        let mut list = CommandList::new();
-                        list.commands.extend(buf.iter().cloned());
-                        let mask = self.render_mask(&list);
-                        ctx.push_mask_layer(mask);
+                        let mut path = BezPath::new();
+                        let mut rect_only = true;
+                        for c in buf.iter() {
+                            if let Command::DrawRect { matrix, .. } = c {
+                                let m = to_affine(matrix);
+                                let pts = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+                                for (i, (x, y)) in pts.iter().enumerate() {
+                                    let pt = m * vello_cpu::kurbo::Point::new(*x, *y);
+                                    if i == 0 {
+                                        path.move_to((pt.x, pt.y));
+                                    } else {
+                                        path.line_to((pt.x, pt.y));
+                                    }
+                                }
+                                path.close_path();
+                            } else {
+                                rect_only = false;
+                                break;
+                            }
+                        }
+                        if rect_only && !path.is_empty() {
+                            ctx.push_clip_layer(&path);
+                        } else {
+                            let mut list = CommandList::new();
+                            list.commands.extend(buf.iter().cloned());
+                            let mask = self.render_mask(&list);
+                            ctx.push_mask_layer(mask);
+                        }
                         layers += 1;
                         collecting = None;
                         continue;
@@ -332,21 +398,15 @@ impl CpuRenderBackend {
                 }
                 Command::DrawLine { .. } | Command::DrawLineRect { .. } => {}
                 Command::RenderStage3D { .. } => {}
-                Command::RenderAlphaMask { maskee_commands, mask_commands } => {
-                    // 0.261444: AlphaMask 必须真的把 maskee 用 mask 的 alpha 裁掉。
-                    // 之前直接画 maskee（忽略 mask），那些「白色剪影」就原样留在画面上 ——
-                    // 主城里的白色方块就是这批内容。
-                    // 0.261445: 暂时不整屏栅格化遮罩（每处 1600x900 太贵），先只画 maskee。
-                    let _ = mask_commands;
+                Command::RenderAlphaMask { maskee_commands, .. } => {
                     self.run_commands(ctx, maskee_commands);
                 }
                 Command::PushMask => {
-                    if CPU_MASK_ENABLED {
-                        collecting = Some(Vec::new());
-                    }
+                    collecting = Some(Vec::new());
                 }
-                Command::ActivateMask | Command::DeactivateMask => {
-                    if matches!(command, Command::DeactivateMask) && layers > 0 {
+                Command::ActivateMask => {}
+                Command::DeactivateMask => {
+                    if layers > 0 {
                         ctx.pop_layer();
                         layers -= 1;
                     }
@@ -354,14 +414,13 @@ impl CpuRenderBackend {
                 Command::PopMask => {}
             }
         }
-        // 防御：未闭合的遮罩层也要收掉，避免图层栈泄漏。
         while layers > 0 {
             ctx.pop_layer();
             layers -= 1;
         }
     }
 
-    /// 把遮罩图形栅格化成一张 alpha 位图，交给 vello 做 mask 层。
+    /// 把遮罩图形栅格化成一张 alpha 位图（仅非矩形遮罩使用）。
     fn render_mask(&self, commands: &CommandList) -> vello_cpu::Mask {
         let (w, h) = (self.width as u16, self.height as u16);
         let mut pix = Pixmap::new(w, h);
@@ -372,6 +431,8 @@ impl CpuRenderBackend {
         ctx.render(&mut pix, &mut res);
         vello_cpu::Mask::new_alpha(&pix)
     }
+
+    /// 把遮罩图形栅格化成一张 alpha 位图，交给 vello 做 mask 层。
 
     /// 把一组命令渲染进给定尺寸的离屏位图（文字缓存 / CAB 用）。
     fn render_offscreen_into(
@@ -454,6 +515,19 @@ impl RenderBackend for CpuRenderBackend {
     }
 
     fn submit_frame(&mut self, clear: swf::Color, commands: CommandList, cache_entries: Vec<BitmapCacheEntry>) {
+        // 0.261446: 每 60 帧打一次绘制统计（前 5 帧也打）。
+        {
+            static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 5 || n % 60 == 0 {
+                let mut s = DrawStats::default();
+                self.scan_commands(&commands, &mut s);
+                tracing::info!(
+                    "CPU 绘制统计: 位图 {}（缺 {}） · 形状 {} · 矩形 {}（白 {}） · blend {} · alphaMask {}",
+                    s.bitmap, s.bitmap_missing, s.shape, s.rect, s.white_rect, s.blend, s.alpha_mask
+                );
+            }
+        }
         // 0.261439：先处理位图缓存（文字/文本域）—— 每项渲染进自己的离屏位图，
         // 主画布后面用 RenderBitmap 引用它。
         for entry in cache_entries {

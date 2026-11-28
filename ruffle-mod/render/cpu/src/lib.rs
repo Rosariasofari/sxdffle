@@ -34,6 +34,14 @@ use vello_cpu::{Image, ImageSource, Pixmap, RenderContext, Resources};
 
 /// 位图句柄：持有 CPU 像素。用 `Mutex<Arc<Pixmap>>` 是为了让离屏渲染（文字缓存）
 /// 能在同一句柄上换掉整张像素，而主画布绘制时只短暂加锁克隆 Arc。
+/// 0.261463: CPU 后端位图内存账目（相当于 GPU 线的「纹理归属」）。
+pub static CPU_TEX_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static CPU_TEX_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn tex_bytes(p: &Pixmap) -> usize {
+    p.width() as usize * p.height() as usize * 4
+}
+
 pub struct CpuBitmapHandle {
     pixmap: Mutex<Arc<Pixmap>>,
 }
@@ -49,6 +57,15 @@ impl std::fmt::Debug for CpuBitmapHandle {
 }
 
 impl BitmapHandleImpl for CpuBitmapHandle {}
+
+impl Drop for CpuBitmapHandle {
+    fn drop(&mut self) {
+        if let Ok(g) = self.pixmap.lock() {
+            CPU_TEX_BYTES.fetch_sub(tex_bytes(&g), std::sync::atomic::Ordering::Relaxed);
+            CPU_TEX_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
 
 fn handle_of(handle: &BitmapHandle) -> Option<&CpuBitmapHandle> {
     let any: &dyn Any = &*handle.0;
@@ -176,6 +193,8 @@ pub struct DrawStats {
     pub white_in_mask: u32,
     pub black_rect: u32,
     pub black_samples: Vec<String>,
+    pub build_ms: f32,
+    pub render_ms: f32,
     pub samples: Vec<String>,
 }
 
@@ -193,6 +212,8 @@ pub struct CpuRenderBackend {
     /// 0.261456: 离屏渲染复用同一个 ctx（尺寸变化用 reset_and_resize），
     /// 避免每帧为每个 CAB 新建 dispatcher（那是 panic 的来源）。
     off_pair: Option<(RenderContext, Resources)>,
+    last_build_ms: f32,
+    last_render_ms: f32,
 }
 
 impl CpuRenderBackend {
@@ -208,6 +229,8 @@ impl CpuRenderBackend {
             res: Some(Resources::new()),
             off_ctx: None,
             off_pair: None,
+            last_build_ms: 0.0,
+            last_render_ms: 0.0,
         }
     }
 
@@ -745,6 +768,8 @@ impl RenderBackend for CpuRenderBackend {
             let n = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 5 || n % 60 == 0 {
                 let mut s = DrawStats::default();
+                s.build_ms = self.last_build_ms;
+                s.render_ms = self.last_render_ms;
                 self.scan_commands(&commands, &mut s);
                 tracing::info!(
                     "CPU 绘制统计: 位图 {}（缺 {}） · 形状 {} · 矩形 {}（白 {}） · blend {} · alphaMask {}",
@@ -755,6 +780,15 @@ impl RenderBackend for CpuRenderBackend {
                     s.white_in_mask, s.samples
                 );
                 tracing::info!("CPU 黑矩形: 数量 {} · 样本 {:?}", s.black_rect, s.black_samples);
+                let bytes = CPU_TEX_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+                let count = CPU_TEX_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+                tracing::info!(
+                    "CPU 位图账目: {} 张 / {}MB · 阶段 录制 {}ms 栅格 {}ms",
+                    count,
+                    bytes / (1024 * 1024),
+                    s.build_ms,
+                    s.render_ms
+                );
                 tracing::info!(
                     "CPU 形状位图: 绘制 {} · 缺位图 {}",
                     SHAPE_BITMAP_DRAWS.swap(0, std::sync::atomic::Ordering::Relaxed),
@@ -796,6 +830,7 @@ impl RenderBackend for CpuRenderBackend {
             return;
         }
 
+        let t_build = std::time::Instant::now();
         let (w, hh) = (self.width as u16, self.height as u16);
         let _ = (w, hh);
         let mut ctx = self.ctx.take().unwrap_or_else(|| RenderContext::new(self.width as u16, self.height as u16));
@@ -805,7 +840,12 @@ impl RenderBackend for CpuRenderBackend {
         ctx.fill_rect(&Rect::new(0.0, 0.0, self.width as f64, self.height as f64));
         self.run_commands(&mut ctx, &commands);
         ctx.flush();
+        let build_ms = t_build.elapsed().as_secs_f32() * 1000.0;
+        let t_render = std::time::Instant::now();
         ctx.render(&mut self.frame, &mut res);
+        let render_ms = t_render.elapsed().as_secs_f32() * 1000.0;
+        self.last_build_ms = build_ms;
+        self.last_render_ms = render_ms;
         self.ctx = Some(ctx);
         self.res = Some(res);
     }
@@ -818,11 +858,15 @@ impl RenderBackend for CpuRenderBackend {
         let w = u16::try_from(width.get()).map_err(|_| Error::TooLarge)?;
         let h = u16::try_from(height.get()).map_err(|_| Error::TooLarge)?;
         let pixmap = Arc::new(Pixmap::new(w, h));
+        CPU_TEX_BYTES.fetch_add(tex_bytes(&pixmap), std::sync::atomic::Ordering::Relaxed);
+        CPU_TEX_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(BitmapHandle(Arc::new(CpuBitmapHandle { pixmap: Mutex::new(pixmap) })))
     }
 
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, Error> {
         let pixmap = bitmap_to_pixmap(&bitmap).ok_or(Error::UnknownType)?;
+        CPU_TEX_BYTES.fetch_add(tex_bytes(&pixmap), std::sync::atomic::Ordering::Relaxed);
+        CPU_TEX_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(BitmapHandle(Arc::new(CpuBitmapHandle { pixmap: Mutex::new(pixmap) })))
     }
 

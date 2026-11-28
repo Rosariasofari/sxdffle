@@ -69,21 +69,24 @@ fn bitmap_to_pixmap(bitmap: &Bitmap<'_>) -> Option<Arc<Pixmap>> {
         return None;
     }
     let data = bitmap.data();
-    let mut pixels = Vec::with_capacity(w as usize * h as usize);
-    match bitmap.format() {
-        BitmapFormat::Rgba => {
-            for px in data.chunks_exact(4) {
-                pixels.push(PremulRgba8 { r: px[0], g: px[1], b: px[2], a: px[3] });
+    let mut pixmap = Pixmap::new(w, h);
+    {
+        let out = pixmap.data_mut();
+        match bitmap.format() {
+            BitmapFormat::Rgba => {
+                for (dst, px) in out.iter_mut().zip(data.chunks_exact(4)) {
+                    *dst = PremulRgba8 { r: px[0], g: px[1], b: px[2], a: px[3] };
+                }
             }
-        }
-        BitmapFormat::Rgb => {
-            for px in data.chunks_exact(3) {
-                pixels.push(PremulRgba8 { r: px[0], g: px[1], b: px[2], a: 255 });
+            BitmapFormat::Rgb => {
+                for (dst, px) in out.iter_mut().zip(data.chunks_exact(3)) {
+                    *dst = PremulRgba8 { r: px[0], g: px[1], b: px[2], a: 255 };
+                }
             }
+            _ => return None,
         }
-        _ => return None,
     }
-    Some(Arc::new(Pixmap::from_parts(pixels, w, h)))
+    Some(Arc::new(pixmap))
 }
 
 fn to_affine(m: &Matrix) -> Affine {

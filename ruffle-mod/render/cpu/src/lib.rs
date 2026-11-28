@@ -273,7 +273,34 @@ impl CpuRenderBackend {
     }
 
     fn run_commands(&self, ctx: &mut RenderContext, commands: &CommandList) {
+        // 0.261442: 遮罩用「先收集、ActivateMask 时栅格化成 Mask」的方式实现。
+        // Flash 的序列是 PushMask → 遮罩图形 → ActivateMask → 被遮内容 → DeactivateMask → PopMask。
+        // CPU 后端用 vello 的 push_mask_layer(Mask)，语义等价且不需要模板缓冲。
+        // 0.261443: 遮罩实现默认关闭 —— 每个遮罩都整屏栅格化一次，实测 render 203ms/帧。
+        // 保留代码待后续做成「按内容哈希缓存 Mask」。
+        const CPU_MASK_ENABLED: bool = false;
+        let mut collecting: Option<Vec<Command>> = None;
+        let mut layers = 0usize;
         for command in commands.commands.iter() {
+            if CPU_MASK_ENABLED && collecting.is_some() {
+                let buf = collecting.as_mut().unwrap();
+                match command {
+                    Command::ActivateMask => {
+                        let mut list = CommandList::new();
+                        list.commands.extend(buf.iter().cloned());
+                        let mask = self.render_mask(&list);
+                        ctx.push_mask_layer(mask);
+                        layers += 1;
+                        collecting = None;
+                        continue;
+                    }
+                    Command::PushMask | Command::PopMask => continue,
+                    other => {
+                        buf.push(other.clone());
+                        continue;
+                    }
+                }
+            }
             match command {
                 Command::DrawRect { color, matrix } => self.draw_rect(ctx, *color, matrix),
                 Command::RenderBitmap { bitmap, transform, region, .. } => {
@@ -288,15 +315,39 @@ impl CpuRenderBackend {
                 Command::DrawLine { .. } | Command::DrawLineRect { .. } => {}
                 Command::RenderStage3D { .. } => {}
                 Command::RenderAlphaMask { maskee_commands, .. } => {
-                    // M1：先画被遮罩的内容（遮罩效果下个迭代补）。
                     self.run_commands(ctx, maskee_commands);
                 }
-                Command::PushMask
-                | Command::ActivateMask
-                | Command::DeactivateMask
-                | Command::PopMask => {}
+                Command::PushMask => {
+                    if CPU_MASK_ENABLED {
+                        collecting = Some(Vec::new());
+                    }
+                }
+                Command::ActivateMask | Command::DeactivateMask => {
+                    if matches!(command, Command::DeactivateMask) && layers > 0 {
+                        ctx.pop_layer();
+                        layers -= 1;
+                    }
+                }
+                Command::PopMask => {}
             }
         }
+        // 防御：未闭合的遮罩层也要收掉，避免图层栈泄漏。
+        while layers > 0 {
+            ctx.pop_layer();
+            layers -= 1;
+        }
+    }
+
+    /// 把遮罩图形栅格化成一张 alpha 位图，交给 vello 做 mask 层。
+    fn render_mask(&self, commands: &CommandList) -> vello_cpu::Mask {
+        let (w, h) = (self.width as u16, self.height as u16);
+        let mut pix = Pixmap::new(w, h);
+        let mut ctx = RenderContext::new(w, h);
+        let mut res = Resources::new();
+        self.run_commands(&mut ctx, commands);
+        ctx.flush();
+        ctx.render(&mut pix, &mut res);
+        vello_cpu::Mask::new_alpha(&pix)
     }
 
     /// 把一组命令渲染进给定尺寸的离屏位图（文字缓存 / CAB 用）。

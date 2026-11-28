@@ -1,11 +1,8 @@
 //! SXDffle CPU（软件）渲染后端 —— 去掉 GPU 路径的 fork。
 //!
-//! 动机（真机数据）：wgpu 主线战斗峰值 4.2~4.7GB，其中 /dev/kgsl-3d0 1.45~1.72GB
-//! 是驱动侧滞留，应用层无法强制回收；而纹理实际存活只有 130MB。
-//! Flash 走 CPU 光栅化（CefFlashBrowser 插件 572MB），没有这块。
-//!
-//! 本后端用 vello_cpu 把 CommandList 光栅化到 CPU 缓冲，再交给窗口显示。
-//! M1 阶段先打通「能画出正确画面」，Shape 网格 / 遮罩 / 滤镜逐步补。
+//! 0.261439：**支持离屏纹理与位图缓存（CAB）** —— 这是文字/文本域能显示的关键。
+//! ruffle 的文字先渲染进一张离屏位图（cache entry），主画布再用 RenderBitmap 把它画出来；
+//! 之前只实现主画布路径，所以位图有、文字没有。
 
 use fnv::FnvHashMap;
 use ruffle_render::backend::{
@@ -25,50 +22,43 @@ use ruffle_render::quality::StageQuality;
 use ruffle_render::shape_utils::DistilledShape;
 use ruffle_render::tessellator::{DrawType, Mesh, ShapeTessellator};
 use ruffle_render::transform::Transform;
-use std::any::Any;use std::borrow::Cow;
+use std::any::Any;
+use std::borrow::Cow;
+use std::sync::Mutex;
 use std::sync::Arc;
 use swf::Color;
 use vello_cpu::color::{AlphaColor, PremulRgba8, Srgb};
-use vello_cpu::peniko::{ImageQuality, ImageSampler};
 use vello_cpu::kurbo::{Affine, BezPath, Rect};
+use vello_cpu::peniko::{ImageQuality, ImageSampler};
 use vello_cpu::{Image, ImageSource, Pixmap, RenderContext, Resources};
 
-/// 位图句柄：直接持有解码后的 CPU 像素（不再上传 GPU）。
+/// 位图句柄：持有 CPU 像素。用 `Mutex<Arc<Pixmap>>` 是为了让离屏渲染（文字缓存）
+/// 能在同一句柄上换掉整张像素，而主画布绘制时只短暂加锁克隆 Arc。
 pub struct CpuBitmapHandle {
-    pixmap: Arc<Pixmap>,
+    pixmap: Mutex<Arc<Pixmap>>,
 }
 
 impl std::fmt::Debug for CpuBitmapHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pm = self.pixmap.lock().ok();
         f.debug_struct("CpuBitmapHandle")
-            .field("w", &self.pixmap.width())
-            .field("h", &self.pixmap.height())
+            .field("w", &pm.as_ref().map(|p| p.width()))
+            .field("h", &pm.as_ref().map(|p| p.height()))
             .finish()
     }
 }
 
 impl BitmapHandleImpl for CpuBitmapHandle {}
 
-/// 形状句柄：M1 阶段只保存原始网格，光栅化在 M1.1 实现。
-pub struct CpuShapeHandle {
-    pub mesh: Mesh,
-    /// draw 里引用的位图（字形图集 / 图案填充），注册形状时一次性解析成 CPU 像素。
-    pub pixmaps: FnvHashMap<u16, Arc<Pixmap>>,
+fn handle_of(handle: &BitmapHandle) -> Option<&CpuBitmapHandle> {
+    let any: &dyn Any = &*handle.0;
+    any.downcast_ref::<CpuBitmapHandle>()
 }
-
-impl std::fmt::Debug for CpuShapeHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CpuShapeHandle")
-            .field("draws", &self.mesh.draws.len())
-            .finish()
-    }
-}
-
-impl ShapeHandleImpl for CpuShapeHandle {}
 
 fn handle_pixmap(handle: &BitmapHandle) -> Option<Arc<Pixmap>> {
-    let any: &dyn Any = &*handle.0;
-    any.downcast_ref::<CpuBitmapHandle>().map(|h| h.pixmap.clone())
+    let h = handle_of(handle)?;
+    let g = h.pixmap.lock().ok()?;
+    Some(g.clone())
 }
 
 /// 把 ruffle 的位图数据转成 vello 的 Pixmap（premultiplied RGBA8）。
@@ -98,12 +88,7 @@ fn bitmap_to_pixmap(bitmap: &Bitmap<'_>) -> Option<Arc<Pixmap>> {
 
 fn to_affine(m: &Matrix) -> Affine {
     Affine::new([
-        m.a as f64,
-        m.b as f64,
-        m.c as f64,
-        m.d as f64,
-        m.tx.to_pixels(),
-        m.ty.to_pixels(),
+        m.a as f64, m.b as f64, m.c as f64, m.d as f64, m.tx.to_pixels(), m.ty.to_pixels(),
     ])
 }
 
@@ -116,13 +101,29 @@ fn to_color(color: Color) -> AlphaColor<Srgb> {
     ])
 }
 
+/// 形状句柄：注册时三角化，绘制时按颜色合并成路径。
+pub struct CpuShapeHandle {
+    pub mesh: Mesh,
+    pub pixmaps: FnvHashMap<u16, Arc<Pixmap>>,
+}
+
+impl std::fmt::Debug for CpuShapeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CpuShapeHandle").field("draws", &self.mesh.draws.len()).finish()
+    }
+}
+
+impl ShapeHandleImpl for CpuShapeHandle {}
+
+/// 离屏渲染完成句柄（CPU 后端是同步完成的，占位即可）。
+#[derive(Debug)]
+pub struct CpuSyncHandle;
+impl SyncHandle for CpuSyncHandle {}
+
 pub struct CpuRenderBackend {
     width: u32,
     height: u32,
     frame: Pixmap,
-    ctx: RenderContext,
-    res: Resources,
-    bitmaps: FnvHashMap<usize, Arc<Pixmap>>,
     quality: StageQuality,
 }
 
@@ -130,15 +131,7 @@ impl CpuRenderBackend {
     pub fn new(width: u32, height: u32) -> Self {
         let w = u16::try_from(width).unwrap_or(1600);
         let h = u16::try_from(height).unwrap_or(900);
-        Self {
-            width: w as u32,
-            height: h as u32,
-            frame: Pixmap::new(w, h),
-            ctx: RenderContext::new(w, h),
-            res: Resources::new(),
-            bitmaps: FnvHashMap::default(),
-            quality: StageQuality::High,
-        }
+        Self { width: w as u32, height: h as u32, frame: Pixmap::new(w, h), quality: StageQuality::High }
     }
 
     /// 当前帧的 RGBA 缓冲（premultiplied），供宿主拷到窗口。
@@ -150,75 +143,93 @@ impl CpuRenderBackend {
         (self.width, self.height)
     }
 
-    fn draw_bitmap(&mut self, bitmap: &BitmapHandle, transform: &Transform) {
-        let Some(pixmap) = handle_pixmap(bitmap) else {
-            return;
-        };
-        let w = pixmap.width() as f64;
-        let h = pixmap.height() as f64;
-        let quality = if matches!(self.quality, StageQuality::Low | StageQuality::Medium) {
+    fn sample_quality(&self) -> ImageQuality {
+        if matches!(self.quality, StageQuality::Low | StageQuality::Medium) {
             ImageQuality::Low
         } else {
             ImageQuality::Medium
-        };
+        }
+    }
+
+    /// 0.261441: 支持 PixelRegion（字形图集）。
+    ///
+    /// 字体渲染有两种：字形形状（RenderShape）和字形图集（RenderBitmap + region）。
+    /// 之前忽略 region，整张图集被当成一张大图画出去，文字就完全不对/不出现。
+    fn draw_bitmap(
+        &self,
+        ctx: &mut RenderContext,
+        bitmap: &BitmapHandle,
+        transform: &Transform,
+        region: &PixelRegion,
+    ) {
+        let Some(pixmap) = handle_pixmap(bitmap) else { return };
+        let (tw, th) = (pixmap.width() as u32, pixmap.height() as u32);
+        let x0 = region.x_min.min(tw) as f64;
+        let y0 = region.y_min.min(th) as f64;
+        let x1 = region.x_max.min(tw) as f64;
+        let y1 = region.y_max.min(th) as f64;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
         let paint: Image = Image {
             image: ImageSource::Pixmap(pixmap),
             sampler: ImageSampler {
                 x_extend: vello_cpu::peniko::Extend::Pad,
                 y_extend: vello_cpu::peniko::Extend::Pad,
-                quality,
+                quality: self.sample_quality(),
                 alpha: 1.0,
             },
         };
-        self.ctx.set_paint(paint);
-        self.ctx.set_transform(to_affine(&transform.matrix));
-        self.ctx.fill_rect(&Rect::new(0.0, 0.0, w, h));
-        self.ctx.reset_transform();
+        ctx.set_paint(paint);
+        ctx.set_transform(to_affine(&transform.matrix));
+        // 采样偏移：让局部坐标 (x0,y0) 对应图像像素 (0,0)。
+        ctx.set_paint_transform(Affine::translate((-x0, -y0)));
+        ctx.fill_rect(&Rect::new(x0, y0, x1, y1));
+        ctx.reset_paint_transform();
+        ctx.reset_transform();
     }
 
-    fn draw_rect(&mut self, color: Color, matrix: &Matrix) {
-        self.ctx.set_paint(to_color(color));
-        self.ctx.set_transform(to_affine(matrix));
-        self.ctx.fill_rect(&Rect::new(0.0, 0.0, 1.0, 1.0));
-        self.ctx.reset_transform();
+    fn draw_rect(&self, ctx: &mut RenderContext, color: Color, matrix: &Matrix) {
+        // 0.261439: vello 的 fill_rect 按设备坐标解释，不跟随当前变换。
+        // 所以先把单位矩形四角变换到目标空间，再用路径填充。
+        let m = to_affine(matrix);
+        let pts = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let mut path = BezPath::new();
+        for (idx, (x, y)) in pts.iter().enumerate() {
+            let pt = m * vello_cpu::kurbo::Point::new(*x, *y);
+            if idx == 0 {
+                path.move_to((pt.x, pt.y));
+            } else {
+                path.line_to((pt.x, pt.y));
+            }
+        }
+        path.close_path();
+        ctx.set_paint(to_color(color));
+        ctx.fill_path(&path);
     }
 
-    /// 0.261433：**三角网格光栅化**（M1.1）。
-    ///
-    /// ruffle 的形状在注册时已被 `ShapeTessellator` 三角化：每个顶点带颜色。
-    /// vello_cpu 只会填路径，所以这里把同色三角形合并成一条 BezPath 再一次填充 ——
-    /// 纯色 UI 形状（边框/文字/按钮底）通常只有 1~3 种颜色，合并后开销很小。
-    /// 渐变draw按三角形平均色近似（M1.1 够用，M1.3 再上真渐变）。
-    fn draw_shape(&mut self, shape: &ShapeHandle, transform: &Transform) {
+    /// 三角网格光栅化：同色三角形合并成一条 BezPath 再一次填充。
+    fn draw_shape(&self, ctx: &mut RenderContext, shape: &ShapeHandle, transform: &Transform) {
         let any: &dyn Any = &*shape.0;
-        let Some(h) = any.downcast_ref::<CpuShapeHandle>() else {
-            return;
-        };
-        self.ctx.set_transform(to_affine(&transform.matrix));
+        let Some(h) = any.downcast_ref::<CpuShapeHandle>() else { return };
+        ctx.set_transform(to_affine(&transform.matrix));
         for draw in &h.mesh.draws {
-            let _ = &draw.draw_type;
             if let DrawType::Bitmap(bitmap) = &draw.draw_type {
-                // 0.261434：位图填充（字形图集 / 图案）。同一位图的所有三角形合并成一条路径，
-                // 一次填充 —— 文字通常由几十个三角形组成，逐个填会慢很多。
-                let Some(pixmap) = h.pixmaps.get(&bitmap.bitmap_id).cloned() else {
-                    continue;
-                };
+                let Some(pixmap) = h.pixmaps.get(&bitmap.bitmap_id).cloned() else { continue };
                 let mut path = BezPath::new();
                 for tri in draw.indices.chunks_exact(3) {
                     let (Some(a), Some(b), Some(c)) = (
                         draw.vertices.get(tri[0] as usize),
                         draw.vertices.get(tri[1] as usize),
                         draw.vertices.get(tri[2] as usize),
-                    ) else {
-                        continue;
-                    };
+                    ) else { continue };
                     path.move_to((a.x as f64, a.y as f64));
                     path.line_to((b.x as f64, b.y as f64));
                     path.line_to((c.x as f64, c.y as f64));
                     path.close_path();
                 }
                 let quality = if bitmap.is_smoothed { ImageQuality::Medium } else { ImageQuality::Low };
-                self.ctx.set_paint(Image {
+                ctx.set_paint(Image {
                     image: ImageSource::Pixmap(pixmap),
                     sampler: ImageSampler {
                         x_extend: vello_cpu::peniko::Extend::Pad,
@@ -228,16 +239,12 @@ impl CpuRenderBackend {
                     },
                 });
                 let m = &bitmap.matrix;
-                self.ctx.set_paint_transform(Affine::new([
-                    m[0][0] as f64,
-                    m[0][1] as f64,
-                    m[1][0] as f64,
-                    m[1][1] as f64,
-                    m[0][2] as f64,
-                    m[1][2] as f64,
+                ctx.set_paint_transform(Affine::new([
+                    m[0][0] as f64, m[0][1] as f64, m[1][0] as f64, m[1][1] as f64,
+                    m[0][2] as f64, m[1][2] as f64,
                 ]));
-                self.ctx.fill_path(&path);
-                self.ctx.reset_paint_transform();
+                ctx.fill_path(&path);
+                ctx.reset_paint_transform();
                 continue;
             }
             let mut groups: FnvHashMap<(u8, u8, u8, u8), BezPath> = FnvHashMap::default();
@@ -246,19 +253,11 @@ impl CpuRenderBackend {
                     draw.vertices.get(tri[0] as usize),
                     draw.vertices.get(tri[1] as usize),
                     draw.vertices.get(tri[2] as usize),
-                ) else {
-                    continue;
-                };
-                // 三角形平均色（分数 alpha 也参与平均）
+                ) else { continue };
                 let avg = |get: fn(&swf::Color) -> u8| {
                     ((get(&a.color) as u16 + get(&b.color) as u16 + get(&c.color) as u16) / 3) as u8
                 };
-                let key = (
-                    avg(|c| c.r),
-                    avg(|c| c.g),
-                    avg(|c| c.b),
-                    avg(|c| c.a),
-                );
+                let key = (avg(|c| c.r), avg(|c| c.g), avg(|c| c.b), avg(|c| c.a));
                 let path = groups.entry(key).or_default();
                 path.move_to((a.x as f64, a.y as f64));
                 path.line_to((b.x as f64, b.y as f64));
@@ -266,32 +265,58 @@ impl CpuRenderBackend {
                 path.close_path();
             }
             for ((r, g, b, a), path) in groups {
-                self.ctx.set_paint(to_color(Color { r, g, b, a }));
-                self.ctx.fill_path(&path);
+                ctx.set_paint(to_color(Color { r, g, b, a }));
+                ctx.fill_path(&path);
             }
         }
-        self.ctx.reset_transform();
+        ctx.reset_transform();
     }
-    fn run_commands(&mut self, commands: &CommandList) {
+
+    fn run_commands(&self, ctx: &mut RenderContext, commands: &CommandList) {
         for command in commands.commands.iter() {
             match command {
-                Command::DrawRect { color, matrix } => self.draw_rect(*color, matrix),
-                Command::RenderBitmap { bitmap, transform, .. } => self.draw_bitmap(bitmap, transform),
-                Command::Blend(list, _mode) => {
-                    self.ctx.push_opacity_layer(1.0);
-                    self.run_commands(list);
-                    self.ctx.pop_layer();
+                Command::DrawRect { color, matrix } => self.draw_rect(ctx, *color, matrix),
+                Command::RenderBitmap { bitmap, transform, region, .. } => {
+                    self.draw_bitmap(ctx, bitmap, transform, region)
                 }
-                Command::RenderShape { shape, transform } => self.draw_shape(shape, transform),
+                Command::RenderShape { shape, transform } => self.draw_shape(ctx, shape, transform),
+                Command::Blend(list, _mode) => {
+                    ctx.push_opacity_layer(1.0);
+                    self.run_commands(ctx, list);
+                    ctx.pop_layer();
+                }
                 Command::DrawLine { .. } | Command::DrawLineRect { .. } => {}
                 Command::RenderStage3D { .. } => {}
-                Command::RenderAlphaMask { .. }
-                | Command::PushMask
+                Command::RenderAlphaMask { maskee_commands, .. } => {
+                    // M1：先画被遮罩的内容（遮罩效果下个迭代补）。
+                    self.run_commands(ctx, maskee_commands);
+                }
+                Command::PushMask
                 | Command::ActivateMask
                 | Command::DeactivateMask
                 | Command::PopMask => {}
             }
         }
+    }
+
+    /// 把一组命令渲染进给定尺寸的离屏位图（文字缓存 / CAB 用）。
+    fn render_offscreen_into(
+        &self,
+        target: &mut Pixmap,
+        clear: Option<Color>,
+        commands: &CommandList,
+    ) {
+        let (w, h) = (target.width(), target.height());
+        let mut ctx = RenderContext::new(w, h);
+        let mut res = Resources::new();
+        ctx.reset();
+        if let Some(c) = clear {
+            ctx.set_paint(to_color(c));
+            ctx.fill_rect(&Rect::new(0.0, 0.0, w as f64, h as f64));
+        }
+        self.run_commands(&mut ctx, commands);
+        ctx.flush();
+        ctx.render(target, &mut res);
     }
 }
 
@@ -306,14 +331,11 @@ impl RenderBackend for CpuRenderBackend {
         self.width = w as u32;
         self.height = h as u32;
         self.frame = Pixmap::new(w, h);
-        self.ctx = RenderContext::new(w, h);
     }
 
     fn register_shape(&mut self, shape: DistilledShape, bitmap_source: &dyn BitmapSource) -> ShapeHandle {
         let mut tess = ShapeTessellator::new();
         let mesh = tess.tessellate_shape(shape, bitmap_source);
-        // 0.261434：把 DrawType::Bitmap 引用的位图提前解析成 CPU 像素，
-        // 否则字形图集/图案填充在绘制时拿不到（UI 文字缺失就是这个原因）。
         let mut ids: Vec<u16> = Vec::new();
         for draw in &mesh.draws {
             if let DrawType::Bitmap(bitmap) = &draw.draw_type {
@@ -333,27 +355,58 @@ impl RenderBackend for CpuRenderBackend {
         ShapeHandle(Arc::new(CpuShapeHandle { mesh, pixmaps }))
     }
 
+    fn is_offscreen_supported(&self) -> bool {
+        true
+    }
+
     fn render_offscreen(
         &mut self,
-        _handle: BitmapHandle,
-        _commands: CommandList,
+        handle: BitmapHandle,
+        commands: CommandList,
         _quality: StageQuality,
         _bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>> {
-        None
+        let h = handle_of(&handle)?;
+        let (w, hh) = {
+            let g = h.pixmap.lock().ok()?;
+            (g.width(), g.height())
+        };
+        let mut target = Pixmap::new(w, hh);
+        self.render_offscreen_into(&mut target, None, &commands);
+        if let Ok(mut g) = h.pixmap.lock() {
+            *g = Arc::new(target);
+        }
+        Some(Box::new(CpuSyncHandle))
     }
 
-    fn submit_frame(&mut self, clear: swf::Color, commands: CommandList, _cache: Vec<BitmapCacheEntry>) {
-        self.ctx.reset();
-        let clear_color = Color::from_rgba(clear.to_rgba());
-        self.ctx.set_paint(to_color(clear_color));
-        let (w, h) = (self.width as f64, self.height as f64);
-        self.ctx.fill_rect(&Rect::new(0.0, 0.0, w, h));
-        self.run_commands(&commands);
-        self.ctx.flush();
-        let frame = &mut self.frame;
-        let res = &mut self.res;
-        self.ctx.render(frame, res);
+    fn submit_frame(&mut self, clear: swf::Color, commands: CommandList, cache_entries: Vec<BitmapCacheEntry>) {
+        // 0.261439：先处理位图缓存（文字/文本域）—— 每项渲染进自己的离屏位图，
+        // 主画布后面用 RenderBitmap 引用它。
+        for entry in cache_entries {
+            let Some(h) = handle_of(&entry.handle) else { continue };
+            let (w, hh) = {
+                let Ok(g) = h.pixmap.lock() else { continue };
+                (g.width(), g.height())
+            };
+            if w == 0 || hh == 0 {
+                continue;
+            }
+            let mut target = Pixmap::new(w, hh);
+            self.render_offscreen_into(&mut target, Some(entry.clear), &entry.commands);
+            if let Ok(mut g) = h.pixmap.lock() {
+                *g = Arc::new(target);
+            }
+        }
+
+        let (w, hh) = (self.width as u16, self.height as u16);
+        let mut ctx = RenderContext::new(w, hh);
+        let mut res = Resources::new();
+        ctx.reset();
+        ctx.set_paint(to_color(Color::from_rgba(clear.to_rgba())));
+        ctx.fill_rect(&Rect::new(0.0, 0.0, self.width as f64, self.height as f64));
+        self.run_commands(&mut ctx, &commands);
+        ctx.flush();
+        ctx.render(&mut self.frame, &mut res);
     }
 
     fn create_empty_texture(
@@ -364,27 +417,44 @@ impl RenderBackend for CpuRenderBackend {
         let w = u16::try_from(width.get()).map_err(|_| Error::TooLarge)?;
         let h = u16::try_from(height.get()).map_err(|_| Error::TooLarge)?;
         let pixmap = Arc::new(Pixmap::new(w, h));
-        self.bitmaps.insert(Arc::as_ptr(&pixmap) as usize, pixmap.clone());
-        Ok(BitmapHandle(Arc::new(CpuBitmapHandle { pixmap })))
+        Ok(BitmapHandle(Arc::new(CpuBitmapHandle { pixmap: Mutex::new(pixmap) })))
     }
 
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, Error> {
         let pixmap = bitmap_to_pixmap(&bitmap).ok_or(Error::UnknownType)?;
-        self.bitmaps.insert(Arc::as_ptr(&pixmap) as usize, pixmap.clone());
-        Ok(BitmapHandle(Arc::new(CpuBitmapHandle { pixmap })))
+        Ok(BitmapHandle(Arc::new(CpuBitmapHandle { pixmap: Mutex::new(pixmap) })))
     }
 
     fn update_texture(
         &mut self,
         handle: &BitmapHandle,
         bitmap: Bitmap<'_>,
-        _region: PixelRegion,
+        region_shim: PixelRegion,
     ) -> Result<(), Error> {
-        let new = bitmap_to_pixmap(&bitmap).ok_or(Error::UnknownType)?;
-        let any: &dyn Any = &*handle.0;
-        if let Some(h) = any.downcast_ref::<CpuBitmapHandle>() {
-            let ptr = Arc::as_ptr(&h.pixmap) as usize;
-            self.bitmaps.insert(ptr, new);
+        // 0.261441: 按 region 把新像素拷贝进现有纹理（字形图集就是靠这个逐字上传的）。
+        let src = bitmap_to_pixmap(&bitmap).ok_or(Error::UnknownType)?;
+        let Some(h) = handle_of(handle) else {
+            return Ok(());
+        };
+        let Ok(mut guard) = h.pixmap.lock() else {
+            return Ok(());
+        };
+        let (dw, dh) = (guard.width() as u32, guard.height() as u32);
+        let x0 = region_shim.x_min.min(dw);
+        let y0 = region_shim.y_min.min(dh);
+        let w = (region_shim.x_max.saturating_sub(region_shim.x_min)).min(dw - x0);
+        let hh = (region_shim.y_max.saturating_sub(region_shim.y_min)).min(dh - y0);
+        if w == 0 || hh == 0 {
+            return Ok(());
+        }
+        let target = Arc::make_mut(&mut guard);
+        let src_px = src.data();
+        let dst_px = target.data_mut();
+        let sw = src.width() as usize;
+        for y in 0..hh as usize {
+            let src_row = &src_px[y * sw..y * sw + w as usize];
+            let dst_off = (y0 as usize + y) * dw as usize + x0 as usize;
+            dst_px[dst_off..dst_off + w as usize].copy_from_slice(src_row);
         }
         Ok(())
     }
@@ -405,10 +475,7 @@ impl RenderBackend for CpuRenderBackend {
         self.quality = quality;
     }
 
-    fn compile_pixelbender_shader(
-        &mut self,
-        _shader: PixelBenderShader,
-    ) -> Result<PixelBenderShaderHandle, Error> {
+    fn compile_pixelbender_shader(&mut self, _shader: PixelBenderShader) -> Result<PixelBenderShaderHandle, Error> {
         Err(Error::UnknownType)
     }
 
@@ -425,54 +492,119 @@ impl RenderBackend for CpuRenderBackend {
         Ok(())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ruffle_render::bitmap::Bitmap;
-
-    fn rect_list() -> CommandList {
-        let mut cl = CommandList::new();
-        cl.commands.push(Command::DrawRect {
-            color: swf::Color::from_rgba(0x00FF00FF),
-            matrix: Matrix::scale(8.0, 8.0),
-        });
-        cl
-    }
+    use ruffle_render::bitmap::{Bitmap, BitmapFormat};
 
     #[test]
     fn draws_rect() {
         let mut backend = CpuRenderBackend::new(16, 16);
-        let clear = swf::Color::from_rgba(0x000000FF);
-        backend.submit_frame(clear, rect_list(), vec![]);
-        let px = backend.frame_data()[4 * 4 + 4]; // 中心像素（避开边缘 AA）
+        let mut cl = CommandList::new();
+        cl.commands.push(Command::DrawRect {
+            color: swf::Color::from_rgba(0xFF00FF00),
+            matrix: Matrix::scale(16.0, 16.0),
+        });
+        backend.submit_frame(swf::Color::from_rgba(0xFF000000), cl, vec![]);
+        let px = backend.frame_data()[8 * 16 + 8];
         assert!(px.g > 200, "expected green pixel, got {:?}", px);
     }
 
     #[test]
     fn draws_bitmap() {
         let mut backend = CpuRenderBackend::new(8, 8);
-        // 2x2 纯红位图（premultiplied RGBA）
         let data = vec![255u8, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255];
         let bitmap = Bitmap::new(2, 2, BitmapFormat::Rgba, data);
         let handle = backend.register_bitmap(bitmap).expect("register");
         let mut cl = CommandList::new();
         cl.commands.push(Command::RenderBitmap {
             bitmap: handle,
-            transform: Transform {
-                matrix: Matrix::scale(4.0, 4.0),
-                ..Default::default()
-            },
+            transform: Transform { matrix: Matrix::scale(4.0, 4.0), ..Default::default() },
             smoothing: false,
             pixel_snapping: ruffle_render::bitmap::PixelSnapping::Never,
-            region: PixelRegion {
-                x_min: 0,
-                y_min: 0,
-                x_max: 2,
-                y_max: 2,
-            },
+            region: PixelRegion { x_min: 0, y_min: 0, x_max: 2, y_max: 2 },
         });
-        backend.submit_frame(swf::Color::from_rgba(0x000000FF), cl, vec![]);
-        let px = backend.frame_data()[0];
+        backend.submit_frame(swf::Color::from_rgba(0xFF000000), cl, vec![]);
+        let px = backend.frame_data()[4 * 8 + 4];
         assert!(px.r > 200, "expected red pixel, got {:?}", px);
+    }
+
+    #[test]
+    fn cache_entry_then_bitmap() {
+        // 模拟文字：先渲染进离屏纹理（cache entry），主画布再把它当位图画出来。
+        let mut backend = CpuRenderBackend::new(8, 8);
+        let handle = backend
+            .create_empty_texture(std::num::NonZeroU32::new(4).unwrap(), std::num::NonZeroU32::new(4).unwrap())
+            .expect("texture");
+        let mut cab = CommandList::new();
+        cab.commands.push(Command::DrawRect {
+            color: swf::Color::from_rgba(0xFF0000FF),
+            matrix: Matrix::scale(4.0, 4.0),
+        });
+        let mut main = CommandList::new();
+        main.commands.push(Command::RenderBitmap {
+            bitmap: handle.clone(),
+            transform: Transform { matrix: Matrix::scale(2.0, 2.0), ..Default::default() },
+            smoothing: false,
+            pixel_snapping: ruffle_render::bitmap::PixelSnapping::Never,
+            region: PixelRegion { x_min: 0, y_min: 0, x_max: 4, y_max: 4 },
+        });
+        let entry = BitmapCacheEntry {
+            handle,
+            commands: cab,
+            clear: swf::Color::from_rgba(0x00000000),
+            filters: vec![],
+        };
+        backend.submit_frame(swf::Color::from_rgba(0xFF000000), main, vec![entry]);
+        let px = backend.frame_data()[2 * 8 + 2];
+        assert!(px.b > 200, "expected blue pixel, got {:?}", px);
+    }
+
+    #[test]
+    fn clear_probe() {
+        let mut b = CpuRenderBackend::new(4, 4);
+        b.submit_frame(swf::Color::from_rgba(0xFF0000FF), CommandList::new(), vec![]);
+        println!("px0={:?} px15={:?}", b.frame_data()[0], b.frame_data()[15]);
+    }
+
+    #[test]
+    fn raw_vello_probe() {
+        use vello_cpu::color::AlphaColor;
+        use vello_cpu::kurbo::Rect;
+        use vello_cpu::{Pixmap, RenderContext, Resources};
+        let mut ctx = RenderContext::new(4, 4);
+        let mut res = Resources::new();
+        let mut pix = Pixmap::new(4, 4);
+        ctx.set_paint(AlphaColor::<vello_cpu::color::Srgb>::new([0.0f32, 0.0, 1.0, 1.0]));
+        ctx.fill_rect(&Rect::new(0.0, 0.0, 4.0, 4.0));
+        ctx.flush();
+        ctx.render(&mut pix, &mut res);
+        println!("RAW px0={:?}", pix.data()[0]);
+    }
+
+    #[test]
+    fn reset_probe() {
+        use vello_cpu::color::AlphaColor;
+        use vello_cpu::kurbo::Rect;
+        use vello_cpu::{Pixmap, RenderContext, Resources};
+        let mut ctx = RenderContext::new(4, 4);
+        let mut res = Resources::new();
+        let mut pix = Pixmap::new(4, 4);
+        ctx.reset();
+        ctx.set_paint(AlphaColor::<vello_cpu::color::Srgb>::new([0.0f32, 0.0, 1.0, 1.0]));
+        ctx.fill_rect(&Rect::new(0.0, 0.0, 4.0, 4.0));
+        ctx.flush();
+        ctx.render(&mut pix, &mut res);
+        println!("RESET px0={:?}", pix.data()[0]);
+        // 用我们的 to_color
+        let c = to_color(swf::Color::from_rgba(0xFF0000FF));
+        let mut ctx2 = RenderContext::new(4, 4);
+        let mut pix2 = Pixmap::new(4, 4);
+        ctx2.set_paint(c);
+        ctx2.fill_rect(&Rect::new(0.0, 0.0, 4.0, 4.0));
+        ctx2.flush();
+        ctx2.render(&mut pix2, &mut res);
+        println!("TOCOLOR px0={:?}", pix2.data()[0]);
     }
 }

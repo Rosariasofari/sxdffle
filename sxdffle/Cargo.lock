@@ -3562,6 +3562,7 @@ dependencies = [
  "log",
  "mimalloc",
  "ndk",
+ "ndk-context",
  "ruffle_common",
  "ruffle_core",
  "ruffle_frontend_utils",

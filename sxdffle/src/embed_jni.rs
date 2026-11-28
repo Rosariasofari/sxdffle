@@ -54,6 +54,26 @@ pub unsafe extern "C" fn Java_rs_ruffle_EmbedFlashController_nativeEmbedStart<'l
 ) -> jlong {
     unowned_env
         .with_env(|env| -> jni::errors::Result<jlong> {
+            // 0.261440: 初始化 ndk-context。
+            //
+            // ruffle 的 getURL/_blank 会走 webbrowser 打开外部浏览器，
+            // 而 webbrowser 在 Android 上需要 ndk_context::android_context()；
+            // 我们的宿主不走 android-activity，所以这里手动初始化一次。
+            // 不初始化会 panic（真机日志：ndk-context lib.rs:72 android context was not init）。
+            #[cfg(target_os = "android")]
+            {
+                static NDK_CTX_INIT: std::sync::Once = std::sync::Once::new();
+                NDK_CTX_INIT.call_once(|| {
+                    if let Ok(vm) = env.get_java_vm() {
+                        let vm_ptr = vm.get_raw() as *mut core::ffi::c_void;
+                        if let Ok(global) = env.new_global_ref(&activity) {
+                            let ctx_ptr = global.into_raw() as *mut core::ffi::c_void;
+                            unsafe { ndk_context::initialize_android_context(vm_ptr, ctx_ptr) };
+                        }
+                    }
+                });
+            }
+
             let config = EmbedConfig {
                 swf_url: get_string(env, &swf_url),
                 referer: get_string(env, &referer),

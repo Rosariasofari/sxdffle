@@ -34,6 +34,8 @@ tikv-jemallocator = { version = "0.6", optional = true }
 ruffle_render_cpu = { path = "../ruffle-mod/render/cpu", optional = true }
 android-activity = { version = "0.6.1", features = ["game-activity"] }
 android_logger = "0.15.1"
+# 0.261440：给 webbrowser 之类的库提供 Android context（否则 getURL/_blank 会 panic）
+ndk-context = "0.1"
 
 jni = "0.22.4"
 # reqwest (via ruffle_frontend_utils' `rustls-tls`) verifies certificates with this,

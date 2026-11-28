@@ -26,7 +26,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::sync::Mutex;
 use std::sync::Arc;
-use swf::Color;
+use swf::{Color, ColorTransform};
 use vello_cpu::color::{AlphaColor, PremulRgba8, Srgb};
 use vello_cpu::kurbo::{Affine, BezPath, Rect};
 use vello_cpu::peniko::{ImageQuality, ImageSampler};
@@ -90,6 +90,19 @@ fn to_affine(m: &Matrix) -> Affine {
     Affine::new([
         m.a as f64, m.b as f64, m.c as f64, m.d as f64, m.tx.to_pixels(), m.ty.to_pixels(),
     ])
+}
+
+/// 0.261445: 应用 Flash 的 ColorTransform（乘 + 加，逐通道）。
+///
+/// 之前完全忽略它：被染色的形状（很多 UI 底板/高亮）都以原始白色画出来，
+/// 看起来就是一块块白方块。
+fn apply_ct(color: Color, ct: &swf::ColorTransform) -> Color {
+    let m = ct.mult_rgba_normalized();
+    let a = ct.add_rgba_normalized();
+    let f = |c: u8, i: usize| -> u8 {
+        (((c as f32 / 255.0) * m[i] + a[i]) * 255.0).clamp(0.0, 255.0) as u8
+    };
+    Color { r: f(color.r, 0), g: f(color.g, 1), b: f(color.b, 2), a: f(color.a, 3) }
 }
 
 fn to_color(color: Color) -> AlphaColor<Srgb> {
@@ -189,7 +202,7 @@ impl CpuRenderBackend {
         ctx.reset_transform();
     }
 
-    fn draw_rect(&self, ctx: &mut RenderContext, color: Color, matrix: &Matrix) {
+    fn draw_rect(&self, ctx: &mut RenderContext, color: Color, matrix: &Matrix, ct: &swf::ColorTransform) {
         // 0.261439: vello 的 fill_rect 按设备坐标解释，不跟随当前变换。
         // 所以先把单位矩形四角变换到目标空间，再用路径填充。
         let m = to_affine(matrix);
@@ -204,12 +217,13 @@ impl CpuRenderBackend {
             }
         }
         path.close_path();
-        ctx.set_paint(to_color(color));
+        ctx.set_paint(to_color(apply_ct(color, ct)));
         ctx.fill_path(&path);
     }
 
     /// 三角网格光栅化：同色三角形合并成一条 BezPath 再一次填充。
     fn draw_shape(&self, ctx: &mut RenderContext, shape: &ShapeHandle, transform: &Transform) {
+        let ct = &transform.color_transform;
         let any: &dyn Any = &*shape.0;
         let Some(h) = any.downcast_ref::<CpuShapeHandle>() else { return };
         ctx.set_transform(to_affine(&transform.matrix));
@@ -257,7 +271,9 @@ impl CpuRenderBackend {
                 let avg = |get: fn(&swf::Color) -> u8| {
                     ((get(&a.color) as u16 + get(&b.color) as u16 + get(&c.color) as u16) / 3) as u8
                 };
-                let key = (avg(|c| c.r), avg(|c| c.g), avg(|c| c.b), avg(|c| c.a));
+                let raw = Color { r: avg(|c| c.r), g: avg(|c| c.g), b: avg(|c| c.b), a: avg(|c| c.a) };
+                let c2 = apply_ct(raw, ct);
+                let key = (c2.r, c2.g, c2.b, c2.a);
                 let path = groups.entry(key).or_default();
                 path.move_to((a.x as f64, a.y as f64));
                 path.line_to((b.x as f64, b.y as f64));
@@ -302,7 +318,9 @@ impl CpuRenderBackend {
                 }
             }
             match command {
-                Command::DrawRect { color, matrix } => self.draw_rect(ctx, *color, matrix),
+                Command::DrawRect { color, matrix } => {
+                    self.draw_rect(ctx, *color, matrix, &ColorTransform::IDENTITY)
+                }
                 Command::RenderBitmap { bitmap, transform, region, .. } => {
                     self.draw_bitmap(ctx, bitmap, transform, region)
                 }
@@ -314,7 +332,12 @@ impl CpuRenderBackend {
                 }
                 Command::DrawLine { .. } | Command::DrawLineRect { .. } => {}
                 Command::RenderStage3D { .. } => {}
-                Command::RenderAlphaMask { maskee_commands, .. } => {
+                Command::RenderAlphaMask { maskee_commands, mask_commands } => {
+                    // 0.261444: AlphaMask 必须真的把 maskee 用 mask 的 alpha 裁掉。
+                    // 之前直接画 maskee（忽略 mask），那些「白色剪影」就原样留在画面上 ——
+                    // 主城里的白色方块就是这批内容。
+                    // 0.261445: 暂时不整屏栅格化遮罩（每处 1600x900 太贵），先只画 maskee。
+                    let _ = mask_commands;
                     self.run_commands(ctx, maskee_commands);
                 }
                 Command::PushMask => {

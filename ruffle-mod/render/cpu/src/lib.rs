@@ -108,6 +108,28 @@ fn apply_ct(color: Color, ct: &swf::ColorTransform) -> Color {
     Color { r: f(color.r, 0), g: f(color.g, 1), b: f(color.b, 2), a: f(color.a, 3) }
 }
 
+/// 0.261459: Flash 混合模式 → vello 混合模式。
+///
+/// 之前完全忽略混合模式（只画内容），乘模式的黑/白层就被当成普通不透明层画出来，
+/// 主城里那块黑色矩形就是这么来的。
+fn map_blend(mode: swf::BlendMode) -> vello_cpu::peniko::BlendMode {
+    use swf::BlendMode as S;
+    use vello_cpu::peniko::{BlendMode as V, Compose, Mix};
+    let src_over = Compose::SrcOver;
+    match mode {
+        S::Normal | S::Layer => V::new(Mix::Normal, src_over),
+        S::Multiply => V::new(Mix::Multiply, src_over),
+        S::Screen => V::new(Mix::Screen, src_over),
+        S::Lighten => V::new(Mix::Lighten, src_over),
+        S::Darken => V::new(Mix::Darken, src_over),
+        S::Difference => V::new(Mix::Difference, src_over),
+        S::Overlay => V::new(Mix::Overlay, src_over),
+        S::HardLight => V::new(Mix::HardLight, src_over),
+        S::Add => V::new(Mix::Normal, Compose::Plus),
+        _ => V::new(Mix::Normal, src_over),
+    }
+}
+
 fn to_color(color: Color) -> AlphaColor<Srgb> {
     AlphaColor::new([
         color.r as f32 / 255.0,
@@ -135,6 +157,11 @@ impl ShapeHandleImpl for CpuShapeHandle {}
 #[derive(Debug)]
 pub struct CpuSyncHandle;
 impl SyncHandle for CpuSyncHandle {}
+
+/// 0.261458: 形状里「位图填充」的绘制次数 / 拿不到位图的次数。
+/// 黑块（面板背景缺失）就是后者造成的。
+pub static SHAPE_BITMAP_DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static SHAPE_BITMAP_MISSING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[derive(Default)]
 pub struct DrawStats {
@@ -264,7 +291,11 @@ impl CpuRenderBackend {
         ctx.set_transform(to_affine(&transform.matrix));
         for draw in &h.mesh.draws {
             if let DrawType::Bitmap(bitmap) = &draw.draw_type {
-                let Some(pixmap) = h.pixmaps.get(&bitmap.bitmap_id).cloned() else { continue };
+                SHAPE_BITMAP_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(pixmap) = h.pixmaps.get(&bitmap.bitmap_id).cloned() else {
+                    SHAPE_BITMAP_MISSING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                };
                 let mut path = BezPath::new();
                 for tri in draw.indices.chunks_exact(3) {
                     let (Some(a), Some(b), Some(c)) = (
@@ -388,15 +419,23 @@ impl CpuRenderBackend {
                     self.draw_bitmap(ctx, bitmap, transform, region)
                 }
                 Command::RenderShape { shape, transform } => self.draw_shape(ctx, shape, transform),
-                Command::Blend(list, _mode) => {
-                    // 0.261453: 不再用 opacity layer —— vello multithreading 下 layer 栈会 panic
-                    // （MaybePresent before initialization）。blend 每帧只有 1 处，直接画内容。
+                Command::Blend(list, mode) => {
+                    // 0.261459: 用 vello 的 blend layer 真正实现混合模式。
+                    let vmode = match mode {
+                        ruffle_render::commands::RenderBlendMode::Builtin(m) => map_blend(*m),
+                        _ => vello_cpu::peniko::BlendMode::new(
+                            vello_cpu::peniko::Mix::Normal,
+                            vello_cpu::peniko::Compose::SrcOver,
+                        ),
+                    };
+                    ctx.push_blend_layer(vmode);
                     self.run_commands(ctx, list);
+                    ctx.pop_layer();
                 }
                 Command::DrawLine { .. } | Command::DrawLineRect { .. } => {}
                 Command::RenderStage3D { .. } => {}
-                Command::RenderAlphaMask { maskee_commands, .. } => {
-                    self.run_commands(ctx, maskee_commands);
+                Command::RenderAlphaMask { maskee_commands, mask_commands } => {
+                    self.draw_alpha_mask(ctx, maskee_commands, mask_commands);
                 }
                 Command::PushMask
                 | Command::ActivateMask
@@ -406,7 +445,131 @@ impl CpuRenderBackend {
         }
     }
 
-    /// 把遮罩图形栅格化成一张 alpha 位图（仅非矩形遮罩使用）。
+    /// 0.261460: 计算一组命令在设备空间的包围盒（用于把 AlphaMask 限制在小区域内栅格化）。
+    fn commands_bounds(&self, commands: &CommandList, acc: &mut Option<(f64, f64, f64, f64)>) {
+        fn add(acc: &mut Option<(f64, f64, f64, f64)>, x0: f64, y0: f64, x1: f64, y1: f64) {
+            *acc = Some(match *acc {
+                None => (x0, y0, x1, y1),
+                Some((ax0, ay0, ax1, ay1)) => (ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)),
+            });
+        }
+        for command in commands.commands.iter() {
+            match command {
+                Command::RenderShape { shape, transform } => {
+                    let any: &dyn Any = &*shape.0;
+                    if let Some(h) = any.downcast_ref::<CpuShapeHandle>() {
+                        let m = to_affine(&transform.matrix);
+                        for draw in &h.mesh.draws {
+                            for v in &draw.vertices {
+                                let pt = m * vello_cpu::kurbo::Point::new(v.x as f64, v.y as f64);
+                                add(acc, pt.x, pt.y, pt.x, pt.y);
+                            }
+                        }
+                    }
+                }
+                Command::RenderBitmap { transform, region, .. } => {
+                    let m = to_affine(&transform.matrix);
+                    let w = region.x_max.saturating_sub(region.x_min) as f64;
+                    let h = region.y_max.saturating_sub(region.y_min) as f64;
+                    let mut x0 = f64::INFINITY;
+                    let mut y0 = f64::INFINITY;
+                    let mut x1 = f64::NEG_INFINITY;
+                    let mut y1 = f64::NEG_INFINITY;
+                    for (x, y) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)] {
+                        let pt = m * vello_cpu::kurbo::Point::new(x, y);
+                        x0 = x0.min(pt.x);
+                        y0 = y0.min(pt.y);
+                        x1 = x1.max(pt.x);
+                        y1 = y1.max(pt.y);
+                    }
+                    add(acc, x0, y0, x1, y1);
+                }
+                Command::DrawRect { matrix, .. } => {
+                    let m = to_affine(matrix);
+                    let a = m * vello_cpu::kurbo::Point::new(0.0, 0.0);
+                    let b = m * vello_cpu::kurbo::Point::new(1.0, 1.0);
+                    add(acc, a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y));
+                }
+                Command::Blend(list, _) => self.commands_bounds(list, acc),
+                Command::RenderAlphaMask { maskee_commands, .. } => {
+                    self.commands_bounds(maskee_commands, acc)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 0.261460: 正确的 AlphaMask —— 只在 maskee 的包围盒内栅格化并乘 alpha。
+    fn draw_alpha_mask(&self, ctx: &mut RenderContext, maskee: &CommandList, mask: &CommandList) {
+        let mut acc = None;
+        self.commands_bounds(maskee, &mut acc);
+        let mut macc = None;
+        self.commands_bounds(mask, &mut macc);
+        let (Some((x0, y0, x1, y1)), Some(_)) = (acc, macc) else {
+            self.run_commands(ctx, maskee);
+            return;
+        };
+        let vw = self.width as f64;
+        let vh = self.height as f64;
+        let bx0 = x0.floor().max(0.0);
+        let by0 = y0.floor().max(0.0);
+        let bx1 = x1.ceil().min(vw);
+        let by1 = y1.ceil().min(vh);
+        if bx1 <= bx0 || by1 <= by0 {
+            return;
+        }
+        let bw = (bx1 - bx0) as u16;
+        let bh = (by1 - by0) as u16;
+        let translate = Affine::translate((-bx0, -by0));
+        let mut content = Pixmap::new(bw, bh);
+        {
+            let mut c = RenderContext::new(bw, bh);
+            let mut r = Resources::new();
+            c.set_transform(translate);
+            self.run_commands(&mut c, maskee);
+            c.flush();
+            c.render(&mut content, &mut r);
+        }
+        let mut m = Pixmap::new(bw, bh);
+        {
+            let mut c = RenderContext::new(bw, bh);
+            let mut r = Resources::new();
+            c.set_transform(translate);
+            self.run_commands(&mut c, mask);
+            c.flush();
+            c.render(&mut m, &mut r);
+        }
+        {
+            let cd = content.data_mut();
+            let md = m.data();
+            for (dst, src) in cd.iter_mut().zip(md.iter()) {
+                let ma = src.a as u32;
+                if ma == 0 {
+                    *dst = PremulRgba8 { r: 0, g: 0, b: 0, a: 0 };
+                    continue;
+                }
+                let f = |c: u8| ((c as u32 * ma) / 255) as u8;
+                dst.r = f(dst.r);
+                dst.g = f(dst.g);
+                dst.b = f(dst.b);
+                dst.a = ((dst.a as u32 * ma) / 255) as u8;
+            }
+        }
+        let paint: Image = Image {
+            image: ImageSource::Pixmap(Arc::new(content)),
+            sampler: ImageSampler {
+                x_extend: vello_cpu::peniko::Extend::Pad,
+                y_extend: vello_cpu::peniko::Extend::Pad,
+                quality: self.sample_quality(),
+                alpha: 1.0,
+            },
+        };
+        ctx.set_paint(paint);
+        ctx.set_transform(Affine::translate((bx0, by0)));
+        ctx.fill_rect(&Rect::new(0.0, 0.0, bw as f64, bh as f64));
+        ctx.reset_transform();
+    }
+
     fn render_mask(&self, commands: &CommandList) -> vello_cpu::Mask {
         let (w, h) = (self.width as u16, self.height as u16);
         let mut pix = Pixmap::new(w, h);
@@ -522,6 +685,11 @@ impl RenderBackend for CpuRenderBackend {
                 tracing::info!(
                     "CPU 白矩形: 遮罩内 {} · 遮罩外样本 {:?}",
                     s.white_in_mask, s.samples
+                );
+                tracing::info!(
+                    "CPU 形状位图: 绘制 {} · 缺位图 {}",
+                    SHAPE_BITMAP_DRAWS.swap(0, std::sync::atomic::Ordering::Relaxed),
+                    SHAPE_BITMAP_MISSING.swap(0, std::sync::atomic::Ordering::Relaxed)
                 );
             }
         }

@@ -16,5 +16,7 @@ ruffle_render = { path = "..", features = ["tessellator"] }
 ruffle_wstr = { path = "../../wstr" }
 swf = { path = "../../swf" }
 tracing = { workspace = true }
-vello_cpu = { version = "0.1", features = ["multithreading"] }
+# 0.261457: 升到 0.4 —— 0.1 的多线程 dispatch 在 clip/图层/重复离屏时会
+# "MaybePresent before initialization" 崩溃（真机每 10~20 秒一次）。
+vello_cpu = { version = "0.4", features = ["multithreading"] }
 fnv = { workspace = true }

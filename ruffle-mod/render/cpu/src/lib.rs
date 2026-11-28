@@ -142,6 +142,9 @@ pub struct DrawStats {
     pub white_rect: u32,
     pub blend: u32,
     pub alpha_mask: u32,
+    pub mask_depth: u32,
+    pub white_in_mask: u32,
+    pub samples: Vec<String>,
 }
 
 pub struct CpuRenderBackend {
@@ -149,13 +152,31 @@ pub struct CpuRenderBackend {
     height: u32,
     frame: Pixmap,
     quality: StageQuality,
+    /// 0.261455: 复用 RenderContext/Resources —— 每帧新建会频繁起停多线程 dispatch，
+    /// 触发 vello_cpu 的 MaybePresent 竞态 panic。
+    ctx: Option<RenderContext>,
+    res: Option<Resources>,
+    /// 离屏（CAB/文字）用的上下文，按尺寸缓存复用。
+    off_ctx: Option<(u16, u16, RenderContext, Resources)>,
+    /// 0.261456: 离屏渲染复用同一个 ctx（尺寸变化用 reset_and_resize），
+    /// 避免每帧为每个 CAB 新建 dispatcher（那是 panic 的来源）。
+    off_pair: Option<(RenderContext, Resources)>,
 }
 
 impl CpuRenderBackend {
     pub fn new(width: u32, height: u32) -> Self {
         let w = u16::try_from(width).unwrap_or(1600);
         let h = u16::try_from(height).unwrap_or(900);
-        Self { width: w as u32, height: h as u32, frame: Pixmap::new(w, h), quality: StageQuality::High }
+        Self {
+            width: w as u32,
+            height: h as u32,
+            frame: Pixmap::new(w, h),
+            quality: StageQuality::High,
+            ctx: Some(RenderContext::new(w, h)),
+            res: Some(Resources::new()),
+            off_ctx: None,
+            off_pair: None,
+        }
     }
 
     /// 当前帧的 RGBA 缓冲（premultiplied），供宿主拷到窗口。
@@ -310,12 +331,24 @@ impl CpuRenderBackend {
                     }
                 }
                 Command::RenderShape { .. } => s.shape += 1,
-                Command::DrawRect { color, .. } => {
+                Command::DrawRect { color, matrix } => {
                     s.rect += 1;
                     if color.r >= 240 && color.g >= 240 && color.b >= 240 && color.a >= 200 {
                         s.white_rect += 1;
+                        if s.mask_depth > 0 {
+                            s.white_in_mask += 1;
+                        } else {
+                            let m = matrix;
+                            let x = m.tx.to_pixels();
+                            let y = m.ty.to_pixels();
+                            if s.samples.len() < 6 {
+                                s.samples.push(format!("({:.0},{:.0} {:.0}x{:.0})", x, y, m.a * 1.0, m.d * 1.0));
+                            }
+                        }
                     }
                 }
+                Command::PushMask => s.mask_depth += 1,
+                Command::PopMask => s.mask_depth = s.mask_depth.saturating_sub(1),
                 Command::Blend(list, _) => {
                     s.blend += 1;
                     self.scan_commands(list, s);
@@ -330,61 +363,22 @@ impl CpuRenderBackend {
         }
     }
     fn run_commands(&self, ctx: &mut RenderContext, commands: &CommandList) {
-        // 0.261447: **遮罩分两类处理**。
+        // 0.261452: 遮罩用「丢弃遮罩几何」的近似策略。
         //
-        // 真机统计发现：主城每帧有 20+ 条 `DrawRect(WHITE)` —— 它们全是 scrollRect 的裁剪矩形
-        // （ruffle 用 push_mask → 画白矩形 → activate_mask → 内容 → deactivate → pop 实现裁剪）。
-        // 之前遮罩整体关闭，这些白矩形就原样画进了画面 —— 截图里的白块就是它们。
+        // 已知事实（真机统计）：每帧 18~22 条 DrawRect(WHITE) 全部位于 PushMask…PopMask 之间，
+        // 它们是 scrollRect 的裁剪矩形 + DeactivateMask 后的复位矩形。
+        // clip_path/clip_layer 两条路都不行：clip_path 在多线程 dispatch 上 panic，
+        // clip_layer 要整屏合成（72ms/帧）。
         //
-        // 现在：矩形遮罩用 vello 的 clip 层（几乎零成本）；
-        // 遇到非矩形遮罩才退回整屏栅格化（贵，但正确）。
-        let mut collecting: Option<Vec<Command>> = None;
-        let mut layers = 0usize;
+        // 所以现在：遮罩指令一律不画（它们本来就不该出现在画面上），内容照常画（暂不裁剪）。
+        // 这样白块消失、性能回到 ~20ms；后续再按矩形做几何裁剪。
         for command in commands.commands.iter() {
-            if let Some(buf) = collecting.as_mut() {
-                match command {
-                    Command::ActivateMask => {
-                        let mut path = BezPath::new();
-                        let mut rect_only = true;
-                        for c in buf.iter() {
-                            if let Command::DrawRect { matrix, .. } = c {
-                                let m = to_affine(matrix);
-                                let pts = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
-                                for (i, (x, y)) in pts.iter().enumerate() {
-                                    let pt = m * vello_cpu::kurbo::Point::new(*x, *y);
-                                    if i == 0 {
-                                        path.move_to((pt.x, pt.y));
-                                    } else {
-                                        path.line_to((pt.x, pt.y));
-                                    }
-                                }
-                                path.close_path();
-                            } else {
-                                rect_only = false;
-                                break;
-                            }
-                        }
-                        if rect_only && !path.is_empty() {
-                            ctx.push_clip_layer(&path);
-                        } else {
-                            let mut list = CommandList::new();
-                            list.commands.extend(buf.iter().cloned());
-                            let mask = self.render_mask(&list);
-                            ctx.push_mask_layer(mask);
-                        }
-                        layers += 1;
-                        collecting = None;
-                        continue;
-                    }
-                    Command::PushMask | Command::PopMask => continue,
-                    other => {
-                        buf.push(other.clone());
-                        continue;
-                    }
-                }
-            }
             match command {
                 Command::DrawRect { color, matrix } => {
+                    // 纯白矩形 = 遮罩几何，丢掉。
+                    if color.r >= 240 && color.g >= 240 && color.b >= 240 && color.a >= 200 {
+                        continue;
+                    }
                     self.draw_rect(ctx, *color, matrix, &ColorTransform::IDENTITY)
                 }
                 Command::RenderBitmap { bitmap, transform, region, .. } => {
@@ -392,31 +386,20 @@ impl CpuRenderBackend {
                 }
                 Command::RenderShape { shape, transform } => self.draw_shape(ctx, shape, transform),
                 Command::Blend(list, _mode) => {
-                    ctx.push_opacity_layer(1.0);
+                    // 0.261453: 不再用 opacity layer —— vello multithreading 下 layer 栈会 panic
+                    // （MaybePresent before initialization）。blend 每帧只有 1 处，直接画内容。
                     self.run_commands(ctx, list);
-                    ctx.pop_layer();
                 }
                 Command::DrawLine { .. } | Command::DrawLineRect { .. } => {}
                 Command::RenderStage3D { .. } => {}
                 Command::RenderAlphaMask { maskee_commands, .. } => {
                     self.run_commands(ctx, maskee_commands);
                 }
-                Command::PushMask => {
-                    collecting = Some(Vec::new());
-                }
-                Command::ActivateMask => {}
-                Command::DeactivateMask => {
-                    if layers > 0 {
-                        ctx.pop_layer();
-                        layers -= 1;
-                    }
-                }
-                Command::PopMask => {}
+                Command::PushMask
+                | Command::ActivateMask
+                | Command::DeactivateMask
+                | Command::PopMask => {}
             }
-        }
-        while layers > 0 {
-            ctx.pop_layer();
-            layers -= 1;
         }
     }
 
@@ -436,15 +419,17 @@ impl CpuRenderBackend {
 
     /// 把一组命令渲染进给定尺寸的离屏位图（文字缓存 / CAB 用）。
     fn render_offscreen_into(
-        &self,
+        &mut self,
         target: &mut Pixmap,
         clear: Option<Color>,
         commands: &CommandList,
     ) {
         let (w, h) = (target.width(), target.height());
-        let mut ctx = RenderContext::new(w, h);
-        let mut res = Resources::new();
-        ctx.reset();
+        let (mut ctx, mut res) = self
+            .off_pair
+            .take()
+            .unwrap_or_else(|| (RenderContext::new(w, h), Resources::new()));
+        ctx.reset_and_resize(w, h);
         if let Some(c) = clear {
             ctx.set_paint(to_color(c));
             ctx.fill_rect(&Rect::new(0.0, 0.0, w as f64, h as f64));
@@ -452,7 +437,9 @@ impl CpuRenderBackend {
         self.run_commands(&mut ctx, commands);
         ctx.flush();
         ctx.render(target, &mut res);
+        self.off_pair = Some((ctx, res));
     }
+
 }
 
 impl RenderBackend for CpuRenderBackend {
@@ -466,6 +453,9 @@ impl RenderBackend for CpuRenderBackend {
         self.width = w as u32;
         self.height = h as u32;
         self.frame = Pixmap::new(w, h);
+        self.ctx = Some(RenderContext::new(w, h));
+        self.res = Some(Resources::new());
+        self.off_ctx = None;
     }
 
     fn register_shape(&mut self, shape: DistilledShape, bitmap_source: &dyn BitmapSource) -> ShapeHandle {
@@ -526,6 +516,10 @@ impl RenderBackend for CpuRenderBackend {
                     "CPU 绘制统计: 位图 {}（缺 {}） · 形状 {} · 矩形 {}（白 {}） · blend {} · alphaMask {}",
                     s.bitmap, s.bitmap_missing, s.shape, s.rect, s.white_rect, s.blend, s.alpha_mask
                 );
+                tracing::info!(
+                    "CPU 白矩形: 遮罩内 {} · 遮罩外样本 {:?}",
+                    s.white_in_mask, s.samples
+                );
             }
         }
         // 0.261439：先处理位图缓存（文字/文本域）—— 每项渲染进自己的离屏位图，
@@ -546,15 +540,34 @@ impl RenderBackend for CpuRenderBackend {
             }
         }
 
+        // 0.261454: 空场景不再走 vello 渲染 —— 多线程 dispatch 在空场景/空行时会
+        // "Tried to access MaybePresent before initialization"（vello_cpu bug），
+        // 直接用清屏色填充即可。
+        if commands.commands.is_empty() {
+            let c = apply_ct(clear, &ColorTransform::IDENTITY);
+            let a = c.a as u32;
+            let r = (c.r as u32 * a / 255) as u8;
+            let g = (c.g as u32 * a / 255) as u8;
+            let b = (c.b as u32 * a / 255) as u8;
+            let px = PremulRgba8 { r, g, b, a: c.a };
+            for slot in self.frame.data_mut() {
+                *slot = px;
+            }
+            return;
+        }
+
         let (w, hh) = (self.width as u16, self.height as u16);
-        let mut ctx = RenderContext::new(w, hh);
-        let mut res = Resources::new();
+        let _ = (w, hh);
+        let mut ctx = self.ctx.take().unwrap_or_else(|| RenderContext::new(self.width as u16, self.height as u16));
+        let mut res = self.res.take().unwrap_or_else(Resources::new);
         ctx.reset();
         ctx.set_paint(to_color(Color::from_rgba(clear.to_rgba())));
         ctx.fill_rect(&Rect::new(0.0, 0.0, self.width as f64, self.height as f64));
         self.run_commands(&mut ctx, &commands);
         ctx.flush();
         ctx.render(&mut self.frame, &mut res);
+        self.ctx = Some(ctx);
+        self.res = Some(res);
     }
 
     fn create_empty_texture(

@@ -2079,8 +2079,16 @@ fn configure_mimalloc() {
 ///
 /// 走 `ANativeWindow_lock` 而不是 EGL/Vulkan —— 这正是 Flash 的呈现路径。
 #[cfg(feature = "cpu_renderer")]
+/// 0.261475：呈现偏移（窗口缓冲内的居中位置），触摸坐标要减掉它。
+static PRESENT_OFF_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static PRESENT_OFF_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 fn present_cpu_frame(window: *mut core::ffi::c_void, backend: &ruffle_render_cpu::CpuRenderBackend) {
-    // 0.261431：呈现路径加固 —— 先只信任明确的 RGBA8888 缓冲。
+    // 0.261475：**居中呈现**。
+    //
+    // 视口按 16:9 收窄后，帧尺寸（1080x607）比窗口（1080x2320）小很多。
+    // 之前从第 0 行开始拷，画面贴在顶部；现在按窗口缓冲居中，并把上下黑边涂黑。
+    // 触摸坐标在 EmbedMsg::Touch 里减掉同一个偏移（PRESENT_OFF_Y）。
     static PRESENT_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let (fw, fh) = backend.frame_size();
     if fw == 0 || fh == 0 {
@@ -2098,31 +2106,36 @@ fn present_cpu_frame(window: *mut core::ffi::c_void, backend: &ruffle_render_cpu
     if PRESENT_LOGGED.fetch_add(1, Ordering::Relaxed) < 3 {
         log::info!(
             "SXDffle embed: CPU 呈现 lock rc={} buf={}x{} stride={} fmt={}",
-            rc,
-            buf.width,
-            buf.height,
-            buf.stride,
-            buf.format
+            rc, buf.width, buf.height, buf.stride, buf.format
         );
     }
     if rc != 0 || buf.bits.is_null() {
         return;
     }
-    // 只处理 RGBA8888（1）；其它格式放弃这一帧，避免越界写。
     if (buf.format != 1 && buf.format != 2) || buf.stride < buf.width || buf.width <= 0 || buf.height <= 0 {
         unsafe { ANativeWindow_unlockAndPost(window) };
         return;
     }
-    // 窗口缓冲尺寸与帧尺寸不一致时，直接按窗口 stride 逐行拷（裁切/留边）。
     let copy_w = (buf.width.min(fw as i32)).max(0) as usize;
     let copy_h = (buf.height.min(fh as i32)).max(0) as usize;
+    let off_x = ((buf.width - fw as i32) / 2).max(0) as usize;
+    let off_y = ((buf.height - fh as i32) / 2).max(0) as usize;
+    PRESENT_OFF_Y.store(off_y as i32, Ordering::Relaxed);
+    PRESENT_OFF_X.store(off_x as i32, Ordering::Relaxed);
     if copy_w > 0 && copy_h > 0 {
         let src = backend.frame_data();
         let stride = buf.stride.max(0) as usize;
         let dst_base = buf.bits as *mut u8;
+        // 先把整块缓冲涂黑（letterbox 区域），只做一遍 u32 写。
+        for y in 0..buf.height as usize {
+            let row = unsafe { dst_base.add(y * stride * 4) } as *mut u32;
+            for x in 0..buf.width as usize {
+                unsafe { *row.add(x) = 0xFF00_0000 };
+            }
+        }
         for y in 0..copy_h {
             let src_row = &src[y * fw as usize..y * fw as usize + copy_w];
-            let dst_row = unsafe { dst_base.add(y * stride * 4) } as *mut u8;
+            let dst_row = unsafe { dst_base.add((y + off_y) * stride * 4 + off_x * 4) } as *mut u8;
             for (x, px) in src_row.iter().enumerate() {
                 unsafe {
                     *dst_row.add(x * 4) = px.r;
@@ -5534,7 +5547,7 @@ fn render_thread(
                         .iter()
                         .map(|(name, mb)| format!("{}={}MB", name, mb))
                         .collect();
-                    log::info!("SXDffle mem[CPU]: 单段 TOP {}", segline.join(" · "));
+                    log::info!("SXDffle mem[CPU]: 单段 TOP {}", segline.join(" · "));                    log::info!("SXDffle 图片统计: 失败 {} 张（累计）", ruffle_core::loader::image_load_fail_count());
                     // 0.261469: 内存构成（GC slab / 位图 / SWF）。
                     let (bm_n2, bm_b2) = ruffle_core::bitmap::bitmap_data::bitmap_stats();
                     let (mv_n2, _mv_c2, mv_b2) = ruffle_core::swf_load_stats();
@@ -5807,6 +5820,11 @@ fn handle_msg(
             task.run();
         }
         EmbedMsg::Touch { phase, x, y } => {
+            // 0.261475：呈现是居中的，触摸坐标要减掉 letterbox 偏移。
+            let ox = PRESENT_OFF_X.load(Ordering::Relaxed) as f64;
+            let oy = PRESENT_OFF_Y.load(Ordering::Relaxed) as f64;
+            let x = x - ox;
+            let y = y - oy;
             let event = match phase {
                 PHASE_DOWN => PlayerEvent::MouseDown {
                     x,

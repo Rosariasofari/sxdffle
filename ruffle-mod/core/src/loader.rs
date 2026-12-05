@@ -175,6 +175,18 @@ pub fn swf_load_fail_count() -> usize {
     SWF_LOAD_FAIL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// 0.261477: 图片（png/jpg/jpeg）加载失败计数 —— 用来解释「进度条有、画面没有」。
+pub static IMAGE_LOAD_FAIL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn image_load_fail_count() -> usize {
+    IMAGE_LOAD_FAIL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn is_image_url_ext(u: &str) -> bool {
+    let low = u.to_ascii_lowercase();
+    low.contains(".png") || low.contains(".jpg") || low.contains(".jpeg")
+}
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("Load cancelled")]
@@ -910,6 +922,14 @@ impl<'gc> MovieLoader<'gc> {
         response: ErrorResponse,
     ) -> Result<(), Error> {
         // 0.261468: SWF 载入失败要显式记下来（用户要求能检测 SWF 是否加载成功）。
+        if is_image_url_ext(&response.url) {
+            IMAGE_LOAD_FAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                "SXDffle 图片加载失败: {} · {:?}",
+                response.url,
+                response.error
+            );
+        }
         if response.url.to_ascii_lowercase().contains(".swf") {
             SWF_LOAD_FAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!(

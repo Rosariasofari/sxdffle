@@ -374,6 +374,63 @@ impl CpuRenderBackend {
                 ctx.reset_paint_transform();
                 continue;
             }
+            // 0.261484：渐变填充（架构级补齐）。
+            //
+            // ruffle 的 DrawType::Gradient 带一个 3x3 矩阵，把形状空间映射到**归一化渐变空间**
+            // （0..1，线性渐变沿 x 轴，中心在 0.5）。之前把它当纯色平均色画，所有渐变 UI 颜色都会偏。
+            if let DrawType::Gradient { matrix, gradient } = &draw.draw_type {
+                let Some(g) = h.mesh.gradients.get(*gradient) else { continue };
+                if g.records.len() < 2 {
+                    continue;
+                }
+                let mut stops = vello_cpu::peniko::ColorStops::new();
+                for rec in &g.records {
+                    stops.push(vello_cpu::peniko::ColorStop {
+                        offset: rec.ratio as f32 / 255.0,
+                        color: to_color(rec.color).into(),
+                    });
+                }
+                let ext = match g.repeat_mode {
+                    swf::GradientSpread::Pad => vello_cpu::peniko::Extend::Pad,
+                    swf::GradientSpread::Repeat => vello_cpu::peniko::Extend::Repeat,
+                    swf::GradientSpread::Reflect => vello_cpu::peniko::Extend::Reflect,
+                };
+                let mut grad = match g.gradient_type {
+                    ruffle_render::shape_utils::GradientType::Linear => {
+                        vello_cpu::peniko::Gradient::new_linear((0.0f32, 0.5f32), (1.0f32, 0.5f32))
+                    }
+                    _ => vello_cpu::peniko::Gradient::new_radial((0.5f32, 0.5f32), 0.5f32),
+                };
+                grad.stops = stops;
+                grad.extend = ext;
+                let mut path = BezPath::new();
+                for tri in draw.indices.chunks_exact(3) {
+                    let (Some(a), Some(b), Some(c)) = (
+                        draw.vertices.get(tri[0] as usize),
+                        draw.vertices.get(tri[1] as usize),
+                        draw.vertices.get(tri[2] as usize),
+                    ) else { continue };
+                    path.move_to((a.x as f64, a.y as f64));
+                    path.line_to((b.x as f64, b.y as f64));
+                    path.line_to((c.x as f64, c.y as f64));
+                    path.close_path();
+                }
+                ctx.set_paint(grad);
+                let grad_aff = Affine::new([
+                    matrix[0][0] as f64,
+                    matrix[1][0] as f64,
+                    matrix[0][1] as f64,
+                    matrix[1][1] as f64,
+                    matrix[0][2] as f64,
+                    matrix[1][2] as f64,
+                ]);
+                // 实验：vello 的渐变画笔用的是「渐变空间→局部空间」，和图片画笔相反，
+                // 所以这里取逆矩阵。
+                ctx.set_paint_transform(grad_aff.inverse());
+                ctx.fill_path(&path);
+                ctx.reset_paint_transform();
+                continue;
+            }
             let mut groups: FnvHashMap<(u8, u8, u8, u8), BezPath> = FnvHashMap::default();
             for tri in draw.indices.chunks_exact(3) {
                 let (Some(a), Some(b), Some(c)) = (
@@ -1326,6 +1383,53 @@ mod tests {
         let px = backend.frame_data();
         assert!(px[1 * 4 + 1].r > 200, "left should be red, got {:?}", px[5]);
         assert!(px[1 * 4 + 2].b > 200, "right should be blue, got {:?}", px[6]);
+    }
+    #[test]
+    fn shape_gradient_fill_linear() {
+        // 0.261484 架构级回归：线性渐变从左红到右蓝。
+        let mut backend = CpuRenderBackend::new(4, 4);
+        let verts = vec![
+            ruffle_render::tessellator::Vertex { x: 0.0, y: 0.0, color: swf::Color::WHITE },
+            ruffle_render::tessellator::Vertex { x: 4.0, y: 0.0, color: swf::Color::WHITE },
+            ruffle_render::tessellator::Vertex { x: 4.0, y: 4.0, color: swf::Color::WHITE },
+            ruffle_render::tessellator::Vertex { x: 0.0, y: 4.0, color: swf::Color::WHITE },
+        ];
+        let records = vec![
+            swf::GradientRecord {
+                ratio: 0,
+                color: swf::Color::from_rgba(0xFF0000FF),
+            },
+            swf::GradientRecord {
+                ratio: 255,
+                color: swf::Color::from_rgba(0xFFFF0000),
+            },
+        ];
+        let draw = ruffle_render::tessellator::Draw {
+            draw_type: DrawType::Gradient {
+                matrix: [[0.25, 0.0, 0.0], [0.0, 0.25, 0.0], [0.0, 0.0, 1.0]],
+                gradient: 0,
+            },
+            vertices: verts,
+            indices: vec![0, 1, 2, 0, 2, 3],
+            mask_index_count: 0,
+        };
+        let mesh = ruffle_render::tessellator::Mesh {
+            draws: vec![draw],
+            gradients: vec![ruffle_render::tessellator::Gradient {
+                gradient_type: ruffle_render::shape_utils::GradientType::Linear,
+                repeat_mode: swf::GradientSpread::Pad,
+                focal_point: swf::Fixed8::ZERO,
+                interpolation: swf::GradientInterpolation::Rgb,
+                records,
+            }],
+        };
+        let shape = ShapeHandle(Arc::new(CpuShapeHandle { mesh, pixmaps: FnvHashMap::default() }));
+        let mut cl = CommandList::new();
+        cl.commands.push(Command::RenderShape { shape, transform: Transform::default() });
+        backend.submit_frame(swf::Color::from_rgba(0x00000000), cl, vec![]);
+        let px = backend.frame_data();
+        assert!(px[1 * 4 + 0].b > 150, "left should be blue-ish, got {:?}", px[4]);
+        assert!(px[1 * 4 + 3].r > 150, "right should be red, got {:?}", px[7]);
     }
     #[test]
     fn clear_probe() {

@@ -772,6 +772,56 @@ fn ensure_mem_monitor() {
 /// 这是定位"1.8GB 到底是谁"最直接的证据：
 /// 能区分 dalvik 堆、gralloc/kgsl 图形缓冲、匿名 malloc 堆、
 /// 以及各个 .so 的文件映射。
+/// 0.261472: 按「单个映射段」列出最大的匿名 rw-p 段。
+/// mem_top_mappings 会把这些段统一聚合成 "[anon rw-p]=553MB"，看不出是谁；
+/// 这里保留每个段的地址与大小，配合 /proc/self/maps 的 [anon:xxx] 名字定位。
+fn mem_top_segments(n: usize) -> Vec<(String, u64)> {
+    let text = match std::fs::read_to_string("/proc/self/smaps") {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let mut cur: Option<(String, u64)> = None;
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let is_header = fields.len() >= 3
+            && fields[0].contains('-')
+            && fields[0]
+                .split('-')
+                .next()
+                .map(|a| a.len() >= 8 && a.chars().all(|c| c.is_ascii_hexdigit()))
+                .unwrap_or(false)
+            && fields[1].len() == 4;
+        if is_header {
+            if let Some((name, kb)) = cur.take() {
+                out.push((name, kb / 1024));
+            }
+            let name = if fields.len() > 5 {
+                fields[5..].join(" ")
+            } else {
+                format!("{} {}", fields[1], fields[0])
+            };
+            cur = Some((name, 0));
+        } else if let Some(rest) = line.strip_prefix("Rss:") {
+            if let Some((_, kb)) = cur.as_mut() {
+                let v: u64 = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                *kb += v;
+            }
+        }
+    }
+    if let Some((name, kb)) = cur {
+        out.push((name, kb / 1024));
+    }
+    out.retain(|(_, mb)| *mb >= 8);
+    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.truncate(n);
+    out
+}
+
 fn mem_top_mappings(n: usize) -> Vec<(String, u64)> {
     use std::collections::HashMap;
     let mut map: HashMap<String, u64> = HashMap::new();
@@ -5477,7 +5527,27 @@ fn render_thread(
                         .iter()
                         .map(|(name, mb)| format!("{}={}MB", name, mb))
                         .collect();
-                    log::info!("SXDffle mem[CPU]: 映射 TOP {}", parts.join(" · "));                    // 0.261469: 内存构成（回答 anon rw-p 509MB 里 GC slab 占多少）。                    let (bm_n2, bm_b2) = ruffle_core::bitmap::bitmap_data::bitmap_stats();                    let (mv_n2, mv_b2) = ruffle_core::swf_load_stats();                    log::info!(                        "SXDffle mem[CPU]: 构成 · GC slab {}MB · 位图 {}个/{}MB · SWF {}部/{}MB · SWF压缩→解压 {}→{}MB",                        ruffle_core::Player::gc_slab_bytes() / (1024 * 1024),                        bm_n2,                        bm_b2 / (1024 * 1024),                        mv_n2,                        mv_b2 / (1024 * 1024),                        ruffle_core::swf_load_stats().1 / (1024 * 1024),                        ruffle_core::swf_load_stats().2 / (1024 * 1024),                    );
+                    log::info!("SXDffle mem[CPU]: 映射 TOP {}", parts.join(" · "));
+                    // 0.261472: 单个最大的匿名段（定位那 ~490MB 的 [anon rw-p]）。
+                    let segs = mem_top_segments(8);
+                    let segline: Vec<String> = segs
+                        .iter()
+                        .map(|(name, mb)| format!("{}={}MB", name, mb))
+                        .collect();
+                    log::info!("SXDffle mem[CPU]: 单段 TOP {}", segline.join(" · "));
+                    // 0.261469: 内存构成（GC slab / 位图 / SWF）。
+                    let (bm_n2, bm_b2) = ruffle_core::bitmap::bitmap_data::bitmap_stats();
+                    let (mv_n2, _mv_c2, mv_b2) = ruffle_core::swf_load_stats();
+                    log::info!(
+                        "SXDffle mem[CPU]: 构成 · GC slab {}MB · 位图 {}个/{}MB · SWF {}部/{}MB · 压缩→解压 {}→{}MB",
+                        ruffle_core::Player::gc_slab_bytes() / (1024 * 1024),
+                        bm_n2,
+                        bm_b2 / (1024 * 1024),
+                        mv_n2,
+                        mv_b2 / (1024 * 1024),
+                        ruffle_core::swf_load_stats().1 / (1024 * 1024),
+                        ruffle_core::swf_load_stats().2 / (1024 * 1024),
+                    );
                     let (swf_ok, swf_fail, swf_bytes) =
                         ruffle_frontend_utils::backends::navigator::swf_load_stats();
                     log::info!(

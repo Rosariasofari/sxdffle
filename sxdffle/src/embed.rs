@@ -5477,7 +5477,7 @@ fn render_thread(
                         .iter()
                         .map(|(name, mb)| format!("{}={}MB", name, mb))
                         .collect();
-                    log::info!("SXDffle mem[CPU]: 映射 TOP {}", parts.join(" · "));
+                    log::info!("SXDffle mem[CPU]: 映射 TOP {}", parts.join(" · "));                    // 0.261469: 内存构成（回答 anon rw-p 509MB 里 GC slab 占多少）。                    let (bm_n2, bm_b2) = ruffle_core::bitmap::bitmap_data::bitmap_stats();                    let (mv_n2, mv_b2) = ruffle_core::swf_load_stats();                    log::info!(                        "SXDffle mem[CPU]: 构成 · GC slab {}MB · 位图 {}个/{}MB · SWF {}部/{}MB · SWF压缩→解压 {}→{}MB",                        ruffle_core::Player::gc_slab_bytes() / (1024 * 1024),                        bm_n2,                        bm_b2 / (1024 * 1024),                        mv_n2,                        mv_b2 / (1024 * 1024),                        ruffle_core::swf_load_stats().1 / (1024 * 1024),                        ruffle_core::swf_load_stats().2 / (1024 * 1024),                    );
                     let (swf_ok, swf_fail, swf_bytes) =
                         ruffle_frontend_utils::backends::navigator::swf_load_stats();
                     log::info!(

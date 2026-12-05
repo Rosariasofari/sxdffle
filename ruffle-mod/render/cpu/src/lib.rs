@@ -450,6 +450,10 @@ impl CpuRenderBackend {
         let cpu_rect_clip = do_clip;
         let mut collecting: Option<Vec<Command>> = None;
         let mut clip_depth: usize = 0;
+        // 0.261471: DeactivateMask → PopMask 之间的绘制要整体丢弃 —— 那是 Flash 的
+        // 模板缓冲复位段（scrollRect 重画白矩形 / Stencil 遮罩画遮罩形状本身）。
+        // 之前只丢白矩形，形状遮罩（黑色实心块）就漏进画面，主城聊天面板的黑块就是它。
+        let mut skip_after_mask: usize = 0;
         // 0.261452: 遮罩用「丢弃遮罩几何」的近似策略。
         //
         // 已知事实（真机统计）：每帧 18~22 条 DrawRect(WHITE) 全部位于 PushMask…PopMask 之间，
@@ -499,6 +503,20 @@ impl CpuRenderBackend {
                     }
                 }
             }
+            if skip_after_mask > 0 {
+                match command {
+                    Command::PopMask => {
+                        skip_after_mask -= 1;
+                        continue;
+                    }
+                    Command::DrawRect { .. }
+                    | Command::RenderShape { .. }
+                    | Command::RenderBitmap { .. }
+                    | Command::RenderAlphaMask { .. }
+                    | Command::Blend(..) => continue,
+                    _ => {}
+                }
+            }
             match command {
                 Command::DrawRect { color, matrix } => {
                     // 纯白矩形 = 遮罩几何，丢掉。
@@ -540,6 +558,7 @@ impl CpuRenderBackend {
                         ctx.pop_clip();
                         clip_depth -= 1;
                     }
+                    skip_after_mask += 1;
                 }
                 Command::PopMask => {}
             }
@@ -560,7 +579,7 @@ impl CpuRenderBackend {
             if hit {
                 let tag = match command {
                     Command::RenderBitmap { region, .. } => format!("bitmap {}x{}", region.x_max - region.x_min, region.y_max - region.y_min),
-                    Command::RenderShape { shape, .. } => {
+                    Command::RenderShape { shape, transform } => {
                         let any: &dyn Any = &*shape.0;
                         if let Some(h) = any.downcast_ref::<CpuShapeHandle>() {
                             let mut bm = 0usize;
@@ -582,7 +601,13 @@ impl CpuRenderBackend {
                                     }
                                 }
                             }
-                            format!("shape[bm{} solid{} {}]", bm, solid, first)
+                            let ct = &transform.color_transform;
+                            let m = ct.mult_rgba_normalized();
+                            let a = ct.add_rgba_normalized();
+                            format!(
+                                "shape[bm{} solid{} {} ct a{:.2}+{:.2} r{:.2}]",
+                                bm, solid, first, m[3], a[3], m[0]
+                            )
                         } else {
                             "shape?".to_string()
                         }
@@ -847,9 +872,34 @@ impl RenderBackend for CpuRenderBackend {
                 );
                 tracing::info!("CPU 黑矩形: 数量 {} · 样本 {:?}", s.black_rect, s.black_samples);
                 {
-                    let mut hits = Vec::new();
-                    self.probe_point(&commands, 200.0, 780.0, &mut hits, 0);
-                    tracing::info!("CPU 探针(200,780): {:?}", hits);
+                    // 0.261469: 多点探针 —— 把聊天面板区域扫一遍，看是哪块没内容。
+                    let pts = [
+                        (60.0, 700.0),
+                        (150.0, 700.0),
+                        (300.0, 700.0),
+                        (60.0, 780.0),
+                        (150.0, 780.0),
+                        (300.0, 780.0),
+                        (150.0, 860.0),
+                        (300.0, 860.0),
+                        (500.0, 780.0),
+                    ];
+                    let mut line = String::new();
+                    for (x, y) in pts {
+                        let mut hits = Vec::new();
+                        self.probe_point(&commands, x, y, &mut hits, 0);
+                        line.push_str(&format!(
+                            "({:.0},{:.0})={} ",
+                            x,
+                            y,
+                            if hits.is_empty() {
+                                "空".to_string()
+                            } else {
+                                hits.join("+")
+                            }
+                        ));
+                    }
+                    tracing::info!("CPU 探针: {}", line);
                 }
                 let bytes = CPU_TEX_BYTES.load(std::sync::atomic::Ordering::Relaxed);
                 let count = CPU_TEX_COUNT.load(std::sync::atomic::Ordering::Relaxed);

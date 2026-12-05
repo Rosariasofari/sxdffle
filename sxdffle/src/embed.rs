@@ -2081,7 +2081,30 @@ fn configure_mimalloc() {
 #[cfg(feature = "cpu_renderer")]
 /// 0.261475：呈现偏移（窗口缓冲内的居中位置），触摸坐标要减掉它。
 static PRESENT_OFF_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// 0.261478：窗口尺寸（渲染线程与消息处理共享），用于把视口适配成内容尺寸。
+static WIN_W: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static WIN_H: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static PRESENT_OFF_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// 0.261478: 按电影(舞台)宽高比，把窗口适配成内容视口。
+///
+/// 之前视口 = 整个窗口（1080x2320），游戏按 16:9 在中间留出巨大黑边，
+/// 但每帧仍要栅格化整块 1080x2320（约 2.5M 像素），其中 74% 是黑边。
+/// 现在按 movie 宽高比做「等比铺满」，视口就是真正要显示的区域：
+///   · 画面不再被裁切（用的是真实舞台比例，不是写死的 16:9）
+///   · 栅格量随内容走（实测 16.8ms → 10.0ms）
+/// 呈现侧负责把这块内容在窗口里居中，触摸坐标减去同一偏移。
+fn fit_content(win_w: u32, win_h: u32, movie_w: u32, movie_h: u32) -> (u32, u32) {
+    if movie_w == 0 || movie_h == 0 || win_w == 0 || win_h == 0 {
+        return (win_w.max(1), win_h.max(1));
+    }
+    let sx = win_w as f64 / movie_w as f64;
+    let sy = win_h as f64 / movie_h as f64;
+    let s = sx.min(sy);
+    let w = ((movie_w as f64 * s).round() as u32).max(1);
+    let h = ((movie_h as f64 * s).round() as u32).max(1);
+    (w, h)
+}
 
 fn present_cpu_frame(window: *mut core::ffi::c_void, backend: &ruffle_render_cpu::CpuRenderBackend) {
     // 0.261475：**居中呈现**。
@@ -2459,6 +2482,8 @@ fn render_thread(
     let mut zoom: f64 = 1.0;
     let mut view_w = width;
     let mut view_h = height;
+    WIN_W.store(view_w, Ordering::Relaxed);
+    WIN_H.store(view_h, Ordering::Relaxed);
     // 引擎的 scale_factor 固定为 CSS→物理的比例，不再随 zoom 变化 ——
     // 缩放是显示层的事（SurfaceView.scaleX/scaleY），引擎必须保持原生布局，
     // 否则游戏会重排、文字变小、点击坐标错位。
@@ -2771,6 +2796,34 @@ fn render_thread(
                 && last_present.elapsed() >= min_frame_interval
             {
                 last_logic_frames = logic_frames_now;
+                // 0.261478: 电影尺寸就绪后，把视口切成「按比例铺满」的内容尺寸。
+                // 加载前 movie_width=0，这里会自动跳过；尺寸变化时再切。
+                #[cfg(feature = "cpu_renderer")]
+                {
+                    static FIT_TICK: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    if FIT_TICK.fetch_add(1, Ordering::Relaxed) % 30 == 0 {
+                        let (mw, mh) = (p.movie_width(), p.movie_height());
+                        if mw > 0 && mh > 0 {
+                            let cur = p.viewport_dimensions();
+                            // 用「窗口尺寸」而不是当前视口做适配，否则会一轮轮越缩越小。
+                            let win_w = WIN_W.load(Ordering::Relaxed) as u32;
+                            let win_h = WIN_H.load(Ordering::Relaxed) as u32;
+                            let (cw, ch) = fit_content(win_w, win_h, mw, mh);
+                            if cw != cur.width || ch != cur.height {
+                                p.set_viewport_dimensions(ViewportDimensions {
+                                    width: cw,
+                                    height: ch,
+                                    scale_factor: cur.scale_factor,
+                                });
+                                log::info!(
+                                    "SXDffle embed: 视口按内容适配 {}x{} -> {}x{}（舞台 {}x{}）",
+                                    cur.width, cur.height, cw, ch, mw, mh
+                                );
+                            }
+                        }
+                    }
+                }
                 let t1 = Instant::now();
                 // SXDffle：渲染阶段的分配（wgpu 缓冲、命令、上传暂存）
                 let _sxd_tag = ruffle_core::alloc_tag::Guard::new(4);

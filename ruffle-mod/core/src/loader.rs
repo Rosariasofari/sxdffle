@@ -168,6 +168,13 @@ impl ContentType {
     }
 }
 
+/// 0.261468: SWF 载入失败计数（与 tag_utils 的成功计数配套，回答「到底哪个 SWF 没加载上」）。
+pub static SWF_LOAD_FAIL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn swf_load_fail_count() -> usize {
+    SWF_LOAD_FAIL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("Load cancelled")]
@@ -902,6 +909,15 @@ impl<'gc> MovieLoader<'gc> {
         handle: LoaderHandle,
         response: ErrorResponse,
     ) -> Result<(), Error> {
+        // 0.261468: SWF 载入失败要显式记下来（用户要求能检测 SWF 是否加载成功）。
+        if response.url.to_ascii_lowercase().contains(".swf") {
+            SWF_LOAD_FAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                "SXDffle SWF 加载失败: {} · {:?}",
+                response.url,
+                response.error
+            );
+        }
         // SXDffle 0.261169：**图片 404 兜底**。
         //
         // 168 的日志把「退出战报后演武场不弹 / 回不去城镇」钉死在一条线上：

@@ -3921,8 +3921,9 @@ fn render_thread(
                 }
                 let (swf_n, swf_comp, swf_raw) = ruffle_core::swf_load_stats();
                 log::info!(
-                    "SXDffle embed: SWF 载入 {} 个 · 压缩 {}MB → 解压 {}MB（整块常驻）",
+                    "SXDffle embed: SWF 载入 {} 个 · 失败 {} 个 · 压缩 {}MB → 解压 {}MB（整块常驻）",
                     swf_n,
+                    ruffle_core::loader::swf_load_fail_count(),
                     swf_comp / (1024 * 1024),
                     swf_raw / (1024 * 1024)
                 );
@@ -5468,6 +5469,24 @@ fn render_thread(
                     bm_bytes / (1024 * 1024),
                     gc_pump_batches
                 );
+                // 0.261464: CPU 线也要有映射 TOP —— 只有 mimalloc 账目看不出非堆的 370MB 是谁。
+                #[cfg(feature = "cpu_renderer")]
+                {
+                    let top = mem_top_mappings(8);
+                    let parts: Vec<String> = top
+                        .iter()
+                        .map(|(name, mb)| format!("{}={}MB", name, mb))
+                        .collect();
+                    log::info!("SXDffle mem[CPU]: 映射 TOP {}", parts.join(" · "));
+                    let (swf_ok, swf_fail, swf_bytes) =
+                        ruffle_frontend_utils::backends::navigator::swf_load_stats();
+                    log::info!(
+                        "SXDffle SWF 统计: 成功 {} · 失败 {} · 累计 {}MB",
+                        swf_ok,
+                        swf_fail,
+                        swf_bytes / (1024 * 1024)
+                    );
+                }
                 // 0.261360: dump frame-time percentiles every 15s (same cadence as RSS).
                 // 0.261384：每 4 次（约 60 秒）打一次 mimalloc 统计 JSON，
                 // 判定 idle 1.1GB 里「活块 / 保留空页」各占多少。

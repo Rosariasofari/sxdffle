@@ -3,6 +3,36 @@ mod http_cache;
 
 pub use http_cache::set_dir as set_http_cache_dir;
 
+/// 记录一次 SWF 成功载入（带体积与耗时日志）。
+fn swf_ok(len: usize, url: &reqwest::Url) {
+    use std::sync::atomic::Ordering::Relaxed;
+    SWF_OK.fetch_add(1, Relaxed);
+    SWF_BYTES.fetch_add(len as u64, Relaxed);
+    tracing::info!("SXDffle SWF 载入成功: {}（{}KB）", shorten_url(url.as_str()), len / 1024);
+}
+
+/// 记录一次 SWF 载入失败（原因写清楚，便于定位缺失内容）。
+fn swf_fail(url: &reqwest::Url, reason: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    SWF_FAIL.fetch_add(1, Relaxed);
+    tracing::warn!("SXDffle SWF 载入失败: {} · 原因 {}", shorten_url(url.as_str()), reason);
+}
+
+/// 只保留 URL 的末尾两段，避免日志被超长路径淹没。
+fn shorten_url(url: &str) -> String {
+    let tail: Vec<&str> = url.rsplit('/').take(2).collect();
+    tail.into_iter().rev().collect::<Vec<_>>().join("/")
+}
+/// 0.261467: SWF 载入统计 —— 直接回答「这个 SWF 到底有没有加载成功」。
+pub static SWF_OK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SWF_FAIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SWF_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (成功数, 失败数, 累计字节)
+pub fn swf_load_stats() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (SWF_OK.load(Relaxed), SWF_FAIL.load(Relaxed), SWF_BYTES.load(Relaxed))
+}
 use crate::backends::navigator::fetch::{Response, ResponseBody};
 use crate::content::PlayingContent;
 use async_channel::{Receiver, Sender, TryRecvError};
@@ -740,7 +770,7 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                 //
                 // 这里对 .swf 走专用路径：send + bytes 一起放进重试循环（最多 3 次），
                 // 成功后整块返回（同时进 HTTP 缓存）。SWF 本来就会整块常驻，不额外增加峰值。
-                if is_get && processed_url.path().ends_with(".swf") {
+                if is_get && processed_url.as_str().to_ascii_lowercase().contains(".swf") {
                     let mut attempt = 0u32;
                     loop {
                         let response = match spawn_tokio(build().send()).await {
@@ -756,6 +786,8 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                                     Timer::after(Duration::from_millis(400 * attempt as u64)).await;
                                     continue;
                                 }
+                                swf_fail(&processed_url, &format!("send: {e}"));
+                                swf_fail(&processed_url, &format!("body: {e}"));
                                 return Err(ErrorResponse {
                                     url: processed_url.to_string(),
                                     error: Error::FetchError(e.to_string()),
@@ -772,6 +804,7 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                             .map(|s| s.to_string());
                         let swf_encoding = ctype.as_deref().and_then(get_encoding);
                         if !response.status().is_success() {
+                            swf_fail(&processed_url, &format!("HTTP {}", response.status()));
                             return Err(ErrorResponse {
                                 url: swf_url.clone(),
                                 error: Error::HttpNotOk(
@@ -784,6 +817,7 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                         }
                         match spawn_tokio(response.bytes()).await {
                             Ok(bytes) => {
+                                swf_ok(bytes.len(), &processed_url);
                                 http_cache::store(&processed_url, &bytes);
                                 let cached: Box<dyn SuccessResponse> = Box::new(Response {
                                     url: swf_url,

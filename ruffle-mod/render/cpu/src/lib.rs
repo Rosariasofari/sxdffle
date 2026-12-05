@@ -432,12 +432,22 @@ impl CpuRenderBackend {
         }
     }
     fn run_commands(&self, ctx: &mut RenderContext, commands: &CommandList) {
+        self.run_commands_inner(ctx, commands, true)
+    }
+
+    /// 0.261465: 离屏（CAB）渲染时不做遮罩裁剪 —— CAB 内容已经是自身坐标系，
+    /// 再按遮罩裁剪会把整张图裁空（聊天面板整块变黑就是这么来的）。
+    fn run_commands_no_clip(&self, ctx: &mut RenderContext, commands: &CommandList) {
+        self.run_commands_inner(ctx, commands, false)
+    }
+
+    fn run_commands_inner(&self, ctx: &mut RenderContext, commands: &CommandList, do_clip: bool) {
         // 0.261462: 恢复 scrollRect 的矩形裁剪。
         //
         // 0.1 的 vello 在 clip_path + 多线程下会 panic，所以之前只能「丢弃遮罩矩形」；
         // 升到 0.4 后已稳定（0 panic / 983 帧），这里重新开启：
         // PushMask → 收集 → ActivateMask：若全是 DrawRect，就 push_clip_path（零分配、不整屏合成）。
-        const CPU_RECT_CLIP: bool = true;
+        let cpu_rect_clip = do_clip;
         let mut collecting: Option<Vec<Command>> = None;
         let mut clip_depth: usize = 0;
         // 0.261452: 遮罩用「丢弃遮罩几何」的近似策略。
@@ -450,7 +460,7 @@ impl CpuRenderBackend {
         // 所以现在：遮罩指令一律不画（它们本来就不该出现在画面上），内容照常画（暂不裁剪）。
         // 这样白块消失、性能回到 ~20ms；后续再按矩形做几何裁剪。
         for command in commands.commands.iter() {
-            if CPU_RECT_CLIP {
+            if cpu_rect_clip {
                 if let Some(buf) = collecting.as_mut() {
                     match command {
                         Command::ActivateMask => {
@@ -520,7 +530,7 @@ impl CpuRenderBackend {
                     self.draw_alpha_mask(ctx, maskee_commands, mask_commands);
                 }
                 Command::PushMask => {
-                    if CPU_RECT_CLIP {
+                    if cpu_rect_clip {
                         collecting = Some(Vec::new());
                     }
                 }
@@ -536,6 +546,62 @@ impl CpuRenderBackend {
         }
     }
 
+    /// 0.261466: 探测某个设备像素被哪些命令覆盖（用于定位黑块里到底画了什么）。
+    fn probe_point(&self, commands: &CommandList, px: f64, py: f64, out: &mut Vec<String>, depth: u32) {
+        if out.len() >= 12 {
+            return;
+        }
+        for command in commands.commands.iter() {
+            let mut one = CommandList::new();
+            one.commands.push(command.clone());
+            let mut b = None;
+            self.commands_bounds(&one, &mut b);
+            let hit = matches!(b, Some((x0, y0, x1, y1)) if px >= x0 && px <= x1 && py >= y0 && py <= y1);
+            if hit {
+                let tag = match command {
+                    Command::RenderBitmap { region, .. } => format!("bitmap {}x{}", region.x_max - region.x_min, region.y_max - region.y_min),
+                    Command::RenderShape { shape, .. } => {
+                        let any: &dyn Any = &*shape.0;
+                        if let Some(h) = any.downcast_ref::<CpuShapeHandle>() {
+                            let mut bm = 0usize;
+                            let mut solid = 0usize;
+                            let mut first = String::new();
+                            for d in &h.mesh.draws {
+                                match &d.draw_type {
+                                    DrawType::Bitmap(_) => bm += 1,
+                                    _ => {
+                                        solid += 1;
+                                        if first.is_empty() {
+                                            if let Some(v) = d.vertices.first() {
+                                                first = format!(
+                                                    "#{:02X}{:02X}{:02X}{:02X}",
+                                                    v.color.a, v.color.r, v.color.g, v.color.b
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            format!("shape[bm{} solid{} {}]", bm, solid, first)
+                        } else {
+                            "shape?".to_string()
+                        }
+                    }
+                    Command::DrawRect { color, .. } => format!("rect #{:02X}{:02X}{:02X}{:02X}", color.a, color.r, color.g, color.b),
+                    Command::Blend(_, _) => "blend".to_string(),
+                    Command::RenderAlphaMask { .. } => "alphaMask".to_string(),
+                    other => format!("{:?}", std::mem::discriminant(other)),
+                };
+                out.push(format!("{}{}", "  ".repeat(depth as usize), tag));
+            }
+            match command {
+                Command::Blend(list, _) | Command::RenderAlphaMask { maskee_commands: list, .. } => {
+                    self.probe_point(list, px, py, out, depth + 1)
+                }
+                _ => {}
+            }
+        }
+    }
     /// 0.261460: 计算一组命令在设备空间的包围盒（用于把 AlphaMask 限制在小区域内栅格化）。
     fn commands_bounds(&self, commands: &CommandList, acc: &mut Option<(f64, f64, f64, f64)>) {
         fn add(acc: &mut Option<(f64, f64, f64, f64)>, x0: f64, y0: f64, x1: f64, y1: f64) {
@@ -691,7 +757,7 @@ impl CpuRenderBackend {
             ctx.set_paint(to_color(c));
             ctx.fill_rect(&Rect::new(0.0, 0.0, w as f64, h as f64));
         }
-        self.run_commands(&mut ctx, commands);
+        self.run_commands_no_clip(&mut ctx, commands);
         ctx.flush();
         ctx.render(target, &mut res);
         self.off_pair = Some((ctx, res));
@@ -780,6 +846,11 @@ impl RenderBackend for CpuRenderBackend {
                     s.white_in_mask, s.samples
                 );
                 tracing::info!("CPU 黑矩形: 数量 {} · 样本 {:?}", s.black_rect, s.black_samples);
+                {
+                    let mut hits = Vec::new();
+                    self.probe_point(&commands, 200.0, 780.0, &mut hits, 0);
+                    tracing::info!("CPU 探针(200,780): {:?}", hits);
+                }
                 let bytes = CPU_TEX_BYTES.load(std::sync::atomic::Ordering::Relaxed);
                 let count = CPU_TEX_COUNT.load(std::sync::atomic::Ordering::Relaxed);
                 tracing::info!(
@@ -798,6 +869,28 @@ impl RenderBackend for CpuRenderBackend {
         }
         // 0.261439：先处理位图缓存（文字/文本域）—— 每项渲染进自己的离屏位图，
         // 主画布后面用 RenderBitmap 引用它。
+        // 0.261465: CAB（离屏缓存）统计 —— 聊天面板黑块怀疑是 CAB 只有清屏色。
+        if !cache_entries.is_empty() {
+            static CAB_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = CAB_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n % 60 == 0 {
+                let first = &cache_entries[0];
+                let (w, h) = handle_pixmap(&first.handle)
+                    .map(|p| (p.width(), p.height()))
+                    .unwrap_or((0, 0));
+                tracing::info!(
+                    "CPU CAB: {} 个 · 首个 {}x{} clear #{:02X}{:02X}{:02X}{:02X} · 命令 {}",
+                    cache_entries.len(),
+                    w,
+                    h,
+                    first.clear.a,
+                    first.clear.r,
+                    first.clear.g,
+                    first.clear.b,
+                    first.commands.commands.len()
+                );
+            }
+        }
         for entry in cache_entries {
             let Some(h) = handle_of(&entry.handle) else { continue };
             let (w, hh) = {

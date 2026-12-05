@@ -338,20 +338,38 @@ impl CpuRenderBackend {
                     path.close_path();
                 }
                 let quality = if bitmap.is_smoothed { ImageQuality::Medium } else { ImageQuality::Low };
+                // 0.261482：位图填充的矩阵修正。
+                //
+                // ruffle 的 Bitmap.matrix 是 **3x3**，由 swf_bitmap_to_gl_matrix 生成：
+                //   形状像素坐标 → 归一化 UV（已经除以 bitmap 宽高、并把 SWF 的 twips 乘过 20）
+                // 而 vello 的 image paint 是按 **像素** 采样的，
+                // 所以 paint_transform 要再乘一个 (w,h) 缩放：
+                //   pixel = (w,h) ∘ matrix3(uv)
+                // 之前按 2x3 像素矩阵去用，等于完全错的映射 → 采样到图集白边（地图整片白）。
+                let mm = &bitmap.matrix;
+                let to_uv = Affine::new([
+                    mm[0][0] as f64,
+                    mm[1][0] as f64,
+                    mm[0][1] as f64,
+                    mm[1][1] as f64,
+                    mm[0][2] as f64,
+                    mm[1][2] as f64,
+                ]);
+                let px_w = pixmap.width() as f64;
+                let px_h = pixmap.height() as f64;
+                let pad = vello_cpu::peniko::Extend::Pad;
+                let rep = vello_cpu::peniko::Extend::Repeat;
+                let (ex, ey) = if bitmap.is_repeating { (rep, rep) } else { (pad, pad) };
                 ctx.set_paint(Image {
                     image: ImageSource::Pixmap(pixmap),
                     sampler: ImageSampler {
-                        x_extend: vello_cpu::peniko::Extend::Pad,
-                        y_extend: vello_cpu::peniko::Extend::Pad,
+                        x_extend: ex,
+                        y_extend: ey,
                         quality,
                         alpha: 1.0,
                     },
                 });
-                let m = &bitmap.matrix;
-                ctx.set_paint_transform(Affine::new([
-                    m[0][0] as f64, m[0][1] as f64, m[1][0] as f64, m[1][1] as f64,
-                    m[0][2] as f64, m[1][2] as f64,
-                ]));
+                ctx.set_paint_transform(Affine::scale_non_uniform(px_w, px_h) * to_uv);
                 ctx.fill_path(&path);
                 ctx.reset_paint_transform();
                 continue;

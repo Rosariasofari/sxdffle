@@ -2803,7 +2803,16 @@ fn render_thread(
                     static FIT_TICK: std::sync::atomic::AtomicU32 =
                         std::sync::atomic::AtomicU32::new(0);
                     if FIT_TICK.fetch_add(1, Ordering::Relaxed) % 30 == 0 {
-                        let (mw, mh) = (p.movie_width(), p.movie_height());
+                        // 0.261482：用 stage 尺寸而不是 movie 尺寸 —— 游戏会把舞台拉高来放底部功能栏，
+                // 之前按 movie 尺寸适配就把这一条裁掉了（功能栏消失）。
+                let (mw, mh) = {
+                    let (sw, sh) = p.stage_size();
+                    if sw > 0 && sh > 0 {
+                        (sw, sh)
+                    } else {
+                        (p.movie_width(), p.movie_height())
+                    }
+                };
                         if mw > 0 && mh > 0 {
                             let cur = p.viewport_dimensions();
                             // 用「窗口尺寸」而不是当前视口做适配，否则会一轮轮越缩越小。

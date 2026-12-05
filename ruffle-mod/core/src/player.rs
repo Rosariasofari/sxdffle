@@ -1147,6 +1147,12 @@ impl Player {
         self.mutate_with_update_context(|context| context.stage.set_letterbox(letterbox))
     }
 
+    /// 0.261482：当前 **舞台** 尺寸（游戏可用 stage.stageWidth/Height 改它，
+    /// 通常比 SWF 的 movie 尺寸高，用来放底部功能栏）。
+    pub fn stage_size(&mut self) -> (u32, u32) {
+        self.mutate_with_update_context(|context| context.stage.stage_size())
+    }
+
     pub fn movie_width(&mut self) -> u32 {
         self.mutate_with_update_context(|context| context.stage.movie_size().0)
     }

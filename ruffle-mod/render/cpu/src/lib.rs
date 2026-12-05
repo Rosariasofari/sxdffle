@@ -1278,6 +1278,56 @@ mod tests {
     }
 
     #[test]
+    fn shape_bitmap_fill_maps_uv_matrix() {
+        // 0.261483 架构级回归：位图填充的形状必须按 3x3 UV 矩阵正确采样。
+        // 4x4 图：左两列红、右两列蓝；四边形 0..4，矩阵 x/4、y/4。
+        let mut backend = CpuRenderBackend::new(4, 4);
+        let mut data = Vec::new();
+        for _y in 0..4 {
+            for x in 0..4 {
+                if x < 2 {
+                    data.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    data.extend_from_slice(&[0, 0, 255, 255]);
+                }
+            }
+        }
+        let handle = backend
+            .register_bitmap(Bitmap::new(4, 4, BitmapFormat::Rgba, data))
+            .expect("bitmap");
+        let pixmap = handle_pixmap(&handle).expect("pixmap");
+        let mut pixmaps = FnvHashMap::default();
+        pixmaps.insert(1u16, pixmap);
+        let verts = vec![
+            ruffle_render::tessellator::Vertex { x: 0.0, y: 0.0, color: swf::Color::WHITE },
+            ruffle_render::tessellator::Vertex { x: 4.0, y: 0.0, color: swf::Color::WHITE },
+            ruffle_render::tessellator::Vertex { x: 4.0, y: 4.0, color: swf::Color::WHITE },
+            ruffle_render::tessellator::Vertex { x: 0.0, y: 4.0, color: swf::Color::WHITE },
+        ];
+        let draw = ruffle_render::tessellator::Draw {
+            draw_type: DrawType::Bitmap(ruffle_render::tessellator::Bitmap {
+                matrix: [[0.25, 0.0, 0.0], [0.0, 0.25, 0.0], [0.0, 0.0, 1.0]],
+                bitmap_id: 1,
+                is_smoothed: false,
+                is_repeating: false,
+            }),
+            vertices: verts,
+            indices: vec![0, 1, 2, 0, 2, 3],
+            mask_index_count: 0,
+        };
+        let mesh = ruffle_render::tessellator::Mesh { draws: vec![draw], gradients: vec![] };
+        let shape = ShapeHandle(Arc::new(CpuShapeHandle { mesh, pixmaps }));
+        let mut cl = CommandList::new();
+        cl.commands.push(Command::RenderShape {
+            shape,
+            transform: Transform::default(),
+        });
+        backend.submit_frame(swf::Color::from_rgba(0x00000000), cl, vec![]);
+        let px = backend.frame_data();
+        assert!(px[1 * 4 + 1].r > 200, "left should be red, got {:?}", px[5]);
+        assert!(px[1 * 4 + 2].b > 200, "right should be blue, got {:?}", px[6]);
+    }
+    #[test]
     fn clear_probe() {
         let mut b = CpuRenderBackend::new(4, 4);
         b.submit_frame(swf::Color::from_rgba(0xFF0000FF), CommandList::new(), vec![]);

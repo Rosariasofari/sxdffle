@@ -2128,8 +2128,10 @@ fn present_cpu_frame(window: *mut core::ffi::c_void, backend: &ruffle_render_cpu
     let rc = unsafe { ANativeWindow_lock(window, &mut buf, core::ptr::null_mut()) };
     if PRESENT_LOGGED.fetch_add(1, Ordering::Relaxed) < 3 {
         log::info!(
-            "SXDffle embed: CPU 呈现 lock rc={} buf={}x{} stride={} fmt={}",
-            rc, buf.width, buf.height, buf.stride, buf.format
+            "SXDffle embed: CPU 呈现 lock rc={} buf={}x{} stride={} fmt={} frame={}x{} off=({}, {})",
+            rc, buf.width, buf.height, buf.stride, buf.format, fw, fh,
+            ((buf.width - fw as i32) / 2).max(0),
+            ((buf.height - fh as i32) / 2).max(0)
         );
     }
     if rc != 0 || buf.bits.is_null() {

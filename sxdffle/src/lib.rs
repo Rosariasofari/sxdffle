@@ -398,6 +398,18 @@ const BIG_HEADER: usize = 16;
 const LARGE_MMAP_THRESHOLD: usize = 256 * 1024;
 const LARGE_MAGIC: u64 = 0x5358_444C_4152_4745; // SXDLARGE
 
+/// 0.261479：直接走 mmap 的大块账目（>=256KB）。
+/// 别处看到的「[anon rw-p] 一堆 10~27MB 段」如果和这里对得上，
+/// 说明那些段是我们的 GC slab / 大对象，而不是 WebView。
+static LARGE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LARGE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 返回 (当前存活字节, 存活块数)
+pub fn large_mmap_stats() -> (usize, usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (LARGE_BYTES.load(Relaxed), LARGE_COUNT.load(Relaxed))
+}
+
 #[inline]
 fn large_mmap_ok(size: usize, align: usize) -> bool {
     size >= LARGE_MMAP_THRESHOLD && align <= 16

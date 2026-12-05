@@ -193,6 +193,10 @@ pub struct DrawStats {
     pub white_in_mask: u32,
     pub black_rect: u32,
     pub black_samples: Vec<String>,
+    pub lines: u32,
+    pub stage3d: u32,
+    pub shader_blend: u32,
+    pub cab: u32,
     pub build_ms: f32,
     pub render_ms: f32,
     pub samples: Vec<String>,
@@ -416,9 +420,14 @@ impl CpuRenderBackend {
                         }
                     }
                 }
+                Command::DrawLine { .. } | Command::DrawLineRect { .. } => s.lines += 1,
+                Command::RenderStage3D { .. } => s.stage3d += 1,
                 Command::PushMask => s.mask_depth += 1,
                 Command::PopMask => s.mask_depth = s.mask_depth.saturating_sub(1),
-                Command::Blend(list, _) => {
+                Command::Blend(list, mode) => {
+                    if matches!(mode, ruffle_render::commands::RenderBlendMode::Shader(_)) {
+                        s.shader_blend += 1;
+                    }
                     s.blend += 1;
                     self.scan_commands(list, s);
                 }
@@ -561,6 +570,95 @@ impl CpuRenderBackend {
                     skip_after_mask += 1;
                 }
                 Command::PopMask => {}
+            }
+        }
+    }
+
+    /// 0.261480: 覆盖率地图 —— 把画布切成 16x9，标出哪些格子完全没有绘制命令。
+    /// 用来发现「整块区域根本没内容」（黑块/缺 UI）的地方。
+    fn coverage_map(&self, commands: &CommandList) -> String {
+        let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
+        self.collect_boxes(commands, &mut boxes, 0);
+        let cols = 16;
+        let rows = 9;
+        let cw = self.width as f64 / cols as f64;
+        let ch = self.height as f64 / rows as f64;
+        let mut out = String::with_capacity((cols + 1) * rows);
+        for r in 0..rows {
+            for c in 0..cols {
+                let cx = (c as f64 + 0.5) * cw;
+                let cy = (r as f64 + 0.5) * ch;
+                let hit = boxes
+                    .iter()
+                    .any(|(x0, y0, x1, y1)| cx >= *x0 && cx <= *x1 && cy >= *y0 && cy <= *y1);
+                out.push(if hit { '#' } else { '.' });
+            }
+            out.push(' ');
+        }
+        out
+    }
+
+    fn collect_boxes(
+        &self,
+        commands: &CommandList,
+        out: &mut Vec<(f64, f64, f64, f64)>,
+        depth: u32,
+    ) {
+        if depth > 6 {
+            return;
+        }
+        for command in commands.commands.iter() {
+            match command {
+                Command::RenderShape { shape, transform } => {
+                    let any: &dyn Any = &*shape.0;
+                    if let Some(h) = any.downcast_ref::<CpuShapeHandle>() {
+                        let m = to_affine(&transform.matrix);
+                        let mut x0 = f64::INFINITY;
+                        let mut y0 = f64::INFINITY;
+                        let mut x1 = f64::NEG_INFINITY;
+                        let mut y1 = f64::NEG_INFINITY;
+                        for draw in &h.mesh.draws {
+                            for v in &draw.vertices {
+                                let pt = m * vello_cpu::kurbo::Point::new(v.x as f64, v.y as f64);
+                                x0 = x0.min(pt.x);
+                                y0 = y0.min(pt.y);
+                                x1 = x1.max(pt.x);
+                                y1 = y1.max(pt.y);
+                            }
+                        }
+                        if x0.is_finite() {
+                            out.push((x0, y0, x1, y1));
+                        }
+                    }
+                }
+                Command::RenderBitmap { transform, region, .. } => {
+                    let m = to_affine(&transform.matrix);
+                    let w = region.x_max.saturating_sub(region.x_min) as f64;
+                    let h = region.y_max.saturating_sub(region.y_min) as f64;
+                    let mut x0 = f64::INFINITY;
+                    let mut y0 = f64::INFINITY;
+                    let mut x1 = f64::NEG_INFINITY;
+                    let mut y1 = f64::NEG_INFINITY;
+                    for (x, y) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)] {
+                        let pt = m * vello_cpu::kurbo::Point::new(x, y);
+                        x0 = x0.min(pt.x);
+                        y0 = y0.min(pt.y);
+                        x1 = x1.max(pt.x);
+                        y1 = y1.max(pt.y);
+                    }
+                    out.push((x0, y0, x1, y1));
+                }
+                Command::DrawRect { matrix, .. } => {
+                    let m = to_affine(matrix);
+                    let a = m * vello_cpu::kurbo::Point::new(0.0, 0.0);
+                    let b = m * vello_cpu::kurbo::Point::new(1.0, 1.0);
+                    out.push((a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)));
+                }
+                Command::Blend(list, _) => self.collect_boxes(list, out, depth + 1),
+                Command::RenderAlphaMask { maskee_commands, .. } => {
+                    self.collect_boxes(maskee_commands, out, depth + 1)
+                }
+                _ => {}
             }
         }
     }
@@ -871,6 +969,16 @@ impl RenderBackend for CpuRenderBackend {
                     s.white_in_mask, s.samples
                 );
                 tracing::info!("CPU 黑矩形: 数量 {} · 样本 {:?}", s.black_rect, s.black_samples);
+
+                tracing::info!("CPU 覆盖图: {}", self.coverage_map(&commands));
+
+                tracing::info!(
+                    "CPU 未实现: 线 {} · Stage3D {} · 像素着色混合 {}（CAB {}）",
+                    s.lines,
+                    s.stage3d,
+                    s.shader_blend,
+                    s.cab
+                );
                 {
                     // 0.261469: 多点探针 —— 把聊天面板区域扫一遍，看是哪块没内容。
                     let pts = [

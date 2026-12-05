@@ -5600,7 +5600,7 @@ fn render_thread(
                         .iter()
                         .map(|(name, mb)| format!("{}={}MB", name, mb))
                         .collect();
-                    log::info!("SXDffle mem[CPU]: 单段 TOP {}", segline.join(" · "));                    log::info!("SXDffle 图片统计: 失败 {} 张（累计）", ruffle_core::loader::image_load_fail_count());
+                    log::info!("SXDffle mem[CPU]: 单段 TOP {}", segline.join(" · "));                    log::info!("SXDffle 图片统计: 失败 {} 张（累计）", ruffle_core::loader::image_load_fail_count());                    let (lb, lc) = crate::large_mmap_stats();                    log::info!("SXDffle mem[CPU]: 大块 mmap {} 块 / {}MB（>=256KB 直通）", lc, lb / (1024 * 1024));
                     // 0.261469: 内存构成（GC slab / 位图 / SWF）。
                     let (bm_n2, bm_b2) = ruffle_core::bitmap::bitmap_data::bitmap_stats();
                     let (mv_n2, _mv_c2, mv_b2) = ruffle_core::swf_load_stats();

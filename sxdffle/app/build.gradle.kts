@@ -37,8 +37,8 @@ android {
         applicationId = sxdAppId
         minSdk = 26
         targetSdk = 35
-        versionCode = 261484
-        versionName = "0.261484-cpu-dev"
+        versionCode = 261485
+        versionName = "0.261485-cpu-dev"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

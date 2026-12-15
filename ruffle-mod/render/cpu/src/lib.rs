@@ -293,6 +293,40 @@ impl CpuRenderBackend {
         ctx.reset_transform();
     }
 
+    /// 0.261485：线条绘制。
+    ///
+    /// ruffle 的 DrawLine / DrawLineRect 只给一个“单位方框”的矩阵：
+    ///   · DrawLine     = 单位方框上边（(0,0)→(1,0)）画一条 1px 线
+    ///   · DrawLineRect = 单位方框的四条边（线框）
+    /// 之前直接丢弃，所有描边类 UI（细边框、分隔线、选中框）都缺。
+    fn draw_line(&self, ctx: &mut RenderContext, color: Color, matrix: &Matrix, rect: bool) {
+        let m = to_affine(matrix);
+        let c = apply_ct(color, &ColorTransform::IDENTITY);
+        if c.a == 0 {
+            return;
+        }
+        ctx.set_paint(to_color(c));
+        ctx.set_stroke(vello_cpu::kurbo::Stroke::new(1.0));
+        let mut path = BezPath::new();
+        if rect {
+            let pts = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)];
+            for (i, (x, y)) in pts.iter().enumerate() {
+                let pt = m * vello_cpu::kurbo::Point::new(*x, *y);
+                if i == 0 {
+                    path.move_to((pt.x, pt.y));
+                } else {
+                    path.line_to((pt.x, pt.y));
+                }
+            }
+        } else {
+            let a = m * vello_cpu::kurbo::Point::new(0.0, 0.0);
+            let b = m * vello_cpu::kurbo::Point::new(1.0, 0.0);
+            path.move_to((a.x, a.y));
+            path.line_to((b.x, b.y));
+        }
+        ctx.stroke_path(&path);
+    }
+
     fn draw_rect(&self, ctx: &mut RenderContext, color: Color, matrix: &Matrix, ct: &swf::ColorTransform) {
         // 0.261439: vello 的 fill_rect 按设备坐标解释，不跟随当前变换。
         // 所以先把单位矩形四角变换到目标空间，再用路径填充。
@@ -626,7 +660,12 @@ impl CpuRenderBackend {
                     self.run_commands(ctx, list);
                     ctx.pop_layer();
                 }
-                Command::DrawLine { .. } | Command::DrawLineRect { .. } => {}
+                Command::DrawLine { color, matrix } => {
+                    self.draw_line(ctx, *color, matrix, false)
+                }
+                Command::DrawLineRect { color, matrix } => {
+                    self.draw_line(ctx, *color, matrix, true)
+                }
                 Command::RenderStage3D { .. } => {}
                 Command::RenderAlphaMask { maskee_commands, mask_commands } => {
                     self.draw_alpha_mask(ctx, maskee_commands, mask_commands);
@@ -1430,6 +1469,23 @@ mod tests {
         let px = backend.frame_data();
         assert!(px[1 * 4 + 0].b > 150, "left should be blue-ish, got {:?}", px[4]);
         assert!(px[1 * 4 + 3].r > 150, "right should be red, got {:?}", px[7]);
+    }
+    #[test]
+    fn draw_line_rect_strokes_border() {
+        // 0.261485：DrawLineRect 应描出单位方框的四条边（1px）。
+        let mut backend = CpuRenderBackend::new(8, 8);
+        let mut cl = CommandList::new();
+        cl.commands.push(Command::DrawLineRect {
+            color: swf::Color::from_rgba(0xFFFFFFFF),
+            matrix: Matrix::scale(8.0, 8.0),
+        });
+        backend.submit_frame(swf::Color::from_rgba(0xFF000000), cl, vec![]);
+        let px = backend.frame_data();
+        let at = |x: usize, y: usize| px[y * 8 + x];
+        // 1px 的描边压在边界上，会有一半覆盖率（抗锯齿），100 以上即算画出。
+        assert!(at(4, 0).r > 100, "top border should be drawn, got {:?}", at(4, 0));
+        assert!(at(0, 4).r > 100, "left border should be drawn, got {:?}", at(0, 4));
+        assert!(at(4, 4).r < 80, "center should stay black, got {:?}", at(4, 4));
     }
     #[test]
     fn clear_probe() {

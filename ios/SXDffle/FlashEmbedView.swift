@@ -31,12 +31,14 @@ final class FlashEmbedView: UIView {
     }
 
     private func startIfNeeded() {
-        guard !started, let params = params, bounds.width > 1, bounds.height > 1 else { return }
+        guard !started else { return }
+        guard let params = params, window != nil, bounds.width > 1, bounds.height > 1 else { return }
         started = true
         layoutMetalLayer()
         let scale = UIScreen.main.scale
         let w = UInt32(max(1, bounds.width * scale))
         let h = UInt32(max(1, bounds.height * scale))
+        NSLog("SXDffle: embed start %ux%u scale=%.1f", w, h, scale)
         controller.start(params: params, cookie: cookie, layer: metalLayer, width: w, height: h, vpScale: scale)
     }
 
@@ -50,6 +52,9 @@ final class FlashEmbedView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         layoutMetalLayer()
+        // 0.1.1：didMoveToWindow 时约束还没走完，bounds 可能是 0；
+        // 首次拿到有效尺寸必须在这里补一次启动，否则视图永远停在黑屏。
+        startIfNeeded()
         if started {
             let scale = UIScreen.main.scale
             controller.resize(width: UInt32(max(1, bounds.width * scale)), height: UInt32(max(1, bounds.height * scale)))

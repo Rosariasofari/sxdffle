@@ -257,6 +257,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     // MARK: - 内嵌 Flash
 
     private func openEmbed(swfUrl: String, referer: String, flashVars: String) {
+        NSLog("SXDffle: openEmbed url=%@ referer=%@ fv=%ld", swfUrl, referer, flashVars.count)
         guard !swfUrl.isEmpty, embedView == nil else { return }
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
             let cookie = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
@@ -268,6 +269,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
 
     private func presentEmbed(swfUrl: String, referer: String, flashVars: String, cookie: String) {
         guard embedView == nil else { return }
+        NSLog("SXDffle: presentEmbed cookie=%ld", cookie.count)
         let embed = FlashEmbedView(frame: .zero)
         embed.translatesAutoresizingMaskIntoConstraints = false
         embed.configure(params: FlashEmbedParams(swfUrl: swfUrl, referer: referer, flashVars: flashVars), cookie: cookie)

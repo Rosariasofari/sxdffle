@@ -35,6 +35,11 @@ use crate::navigator::IosNavigatorInterface;
 use crate::trace::FileLogBackend;
 use crate::ui::IosUiBackend;
 
+/// 裸指针包装：CAMetalLayer 指针只在渲染线程上创建 wgpu surface 时使用一次。
+#[derive(Copy, Clone)]
+struct LayerPtr(*mut c_void);
+unsafe impl Send for LayerPtr {}
+
 // 状态码（Swift 侧轮询）
 pub const STATUS_INIT: i32 = 0;
 pub const STATUS_RUNNING: i32 = 1;
@@ -377,6 +382,7 @@ impl<E: std::error::Error + 'static> FutureSpawner<E> for EmbedExecutor {
 // ---------------------------------------------------------------------------
 
 pub fn start(config: EmbedConfig, layer: *mut c_void, width: u32, height: u32) -> Box<EmbedSession> {
+    let layer = LayerPtr(layer);
     let (tx, rx) = channel();
     let status = Arc::new(AtomicI32::new(STATUS_INIT));
     let frames = Arc::new(AtomicU64::new(0));
@@ -514,7 +520,7 @@ fn recreate_surface(
 
 fn render_thread(
     config: EmbedConfig,
-    layer: *mut c_void,
+    layer: LayerPtr,
     width: u32,
     height: u32,
     rx: Receiver<EmbedMsg>,
@@ -537,7 +543,7 @@ fn render_thread(
     );
 
     // 1. 渲染器：直接以 Swift 传入的 CAMetalLayer 作为 swapchain 目标
-    let mut renderer = make_renderer(layer, width, height)?;
+    let renderer = make_renderer(layer.0, width, height)?;
     log::info!("SXDffle iOS embed: wgpu(Metal) surface 就绪 {}x{}", width, height);
 
     // 2. Player
@@ -708,8 +714,6 @@ fn render_thread(
                         &mut pending_stage,
                         &mut stop_at,
                         scale_factor,
-                        layer,
-                        &mut renderer,
                     ) {
                         quit = true;
                         break;
@@ -796,8 +800,6 @@ fn render_thread(
                     &mut pending_stage,
                     &mut stop_at,
                     scale_factor,
-                    layer,
-                    &mut renderer,
                 ) {
                     break;
                 }

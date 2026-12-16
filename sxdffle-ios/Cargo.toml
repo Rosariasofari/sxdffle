@@ -14,7 +14,7 @@ crate-type = ["staticlib", "rlib"]
 strip = "symbols"
 
 [dependencies]
-log = "0.4.32"
+log = { version = "0.4.32", features = ["std"] }
 tracing = { version = "0.1.44", features = ["log", "log-always"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

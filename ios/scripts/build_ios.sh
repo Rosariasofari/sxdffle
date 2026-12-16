@@ -18,6 +18,9 @@ if ! command -v xcodegen >/dev/null 2>&1; then
 fi
 
 rustup target add aarch64-apple-ios
+rustup target list --installed
+echo "rustc: $(rustc --version)"
+echo "sysroot: $(rustc --print sysroot)"
 
 echo "==> cargo build (aarch64-apple-ios, release)"
 cd "$RUST_DIR"

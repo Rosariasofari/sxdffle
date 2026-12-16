@@ -14,7 +14,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-26
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -32,6 +32,14 @@ jobs:
 
       - name: Install xcodegen
         run: brew install xcodegen
+
+      - name: Rust diagnostics
+        run: |
+          which -a rustup cargo rustc || true
+          rustup show || true
+          rustup target list --installed || true
+          rustc --print sysroot
+          ls "$(rustc --print sysroot)/lib/rustlib/" || true
 
       - name: Build unsigned IPA
         run: bash ios/scripts/build_ios.sh

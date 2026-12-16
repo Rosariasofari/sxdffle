@@ -16,9 +16,6 @@ targets:
         excludes:
           - "Info.plist"
           - "SXDffle-Bridging-Header.h"
-          - "Resources"
-    resources:
-      - path: SXDffle/Resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.sxd.sxdffle.ios

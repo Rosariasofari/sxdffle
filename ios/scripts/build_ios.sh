@@ -40,5 +40,10 @@ echo "==> package unsigned IPA"
 rm -rf Payload SXDffle-unsigned.ipa
 mkdir -p Payload
 cp -R build/SXDffle.xcarchive/Products/Applications/SXDffle.app Payload/
+if [ ! -f Payload/SXDffle.app/sxdffle_inject.js ] || [ ! -f Payload/SXDffle.app/sxdffle_flash_spoof.js ]; then
+  echo "ERROR: JS 资源未打进 app bundle" >&2
+  ls -l Payload/SXDffle.app >&2
+  exit 1
+fi
 zip -qry SXDffle-unsigned.ipa Payload
 echo "IPA: $IOS_DIR/SXDffle-unsigned.ipa"

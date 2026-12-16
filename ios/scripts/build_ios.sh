@@ -1,0 +1,44 @@
+#!/bin/bash
+# 在 macOS 上构建 SXDffle iOS（未签名 IPA）。
+# 用法：bash ios/scripts/build_ios.sh
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+IOS_DIR="$ROOT/ios"
+RUST_DIR="$ROOT/sxdffle-ios"
+
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "cargo not found (install Rust: https://rustup.rs)" >&2
+  exit 1
+fi
+if ! command -v xcodegen >/dev/null 2>&1; then
+  echo "xcodegen not found (brew install xcodegen)" >&2
+  exit 1
+fi
+
+rustup target add aarch64-apple-ios
+
+echo "==> cargo build (aarch64-apple-ios, release)"
+cd "$RUST_DIR"
+cargo build --release --target aarch64-apple-ios
+
+mkdir -p "$IOS_DIR/RustLibs"
+cp "target/aarch64-apple-ios/release/libsxdffle_ios.a" "$IOS_DIR/RustLibs/"
+
+echo "==> xcodegen generate"
+cd "$IOS_DIR"
+xcodegen generate
+
+echo "==> xcodebuild archive (unsigned)"
+xcodebuild -project SXDffle.xcodeproj -scheme SXDffle -configuration Release \
+  -sdk iphoneos -destination "generic/platform=iOS" \
+  -archivePath build/SXDffle.xcarchive archive \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM=""
+
+echo "==> package unsigned IPA"
+rm -rf Payload SXDffle-unsigned.ipa
+mkdir -p Payload
+cp -R build/SXDffle.xcarchive/Products/Applications/SXDffle.app Payload/
+zip -qry SXDffle-unsigned.ipa Payload
+echo "IPA: $IOS_DIR/SXDffle-unsigned.ipa"

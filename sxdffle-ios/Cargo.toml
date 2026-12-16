@@ -1,0 +1,72 @@
+[package]
+# SXDffle iOS —— 基于 Ruffle 引擎的 iPad/iOS 原生 Flash 浏览器（GPU 线 / wgpu Metal）
+# 派生自 sxdffle（Android GPU 线），保留同一份 ruffle-mod 引擎源码与离线补丁
+name = "sxdffle-ios"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "sxdffle_ios"
+crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+strip = "symbols"
+
+[dependencies]
+log = "0.4.32"
+tracing = { version = "0.1.44", features = ["log", "log-always"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+mimalloc = "0.1"
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
+url = "2.5.2"
+libc = "0.2"
+async-task = "4.7.1"
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros"] }
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std"] }
+rustls-platform-verifier = "0.7.1"
+wgpu = "30.0.1"
+fontdb = "0.23"
+
+ruffle_common = { path = "../ruffle-mod/core/common" }
+ruffle_core = { path = "../ruffle-mod/core", features = [
+    "audio",
+    "symphonia",
+    "mp3",
+    "nellymoser",
+    "lzma",
+    "default_compatibility_rules",
+    "default_font",
+] }
+ruffle_render_wgpu = { path = "../ruffle-mod/render/wgpu" }
+ruffle_video_software = { path = "../ruffle-mod/video/software" }
+ruffle_frontend_utils = { path = "../ruffle-mod/frontend-utils", default-features = false, features = ["fs", "navigator", "rustls-tls", "cpal"] }
+
+[patch.crates-io]
+gc-arena = { path = "../gc-arena-sxd" }
+# 0.261399：jpeg-decoder 改单线程解码，避免每次 decode 现 spawn 线程堆（废弃页来源）。
+jpeg-decoder = { path = "../vendor-crates/jpeg-decoder" }
+
+[patch."https://github.com/ruffle-rs/regras3"]
+regress = { path = "../vendor-crates/regras3" }
+
+[patch."https://github.com/ruffle-rs/jpegxr"]
+jpegxr = { path = "../vendor-crates/jpegxr" }
+
+[patch."https://github.com/ruffle-rs/nellymoser"]
+nellymoser-rs = { path = "../vendor-crates/nellymoser" }
+
+[patch."https://github.com/ruffle-rs/rust-flash-lso"]
+flash-lso = { path = "../vendor-crates/rust-flash-lso/flash-lso" }
+
+[patch."https://github.com/ruffle-rs/h263-rs"]
+h263-rs = { path = "../vendor-crates/h263-rs/h263" }
+h263-rs-yuv = { path = "../vendor-crates/h263-rs/yuv" }
+h263-rs-deblock = { path = "../vendor-crates/h263-rs/deblock" }
+
+[patch."https://github.com/ruffle-rs/nihav-vp6"]
+# 注意：`nihav-vp6` 是仓库名，其内部真实包名为下划线形式
+nihav_core = { path = "../vendor-crates/nihav-vp6/nihav-core" }
+nihav_codec_support = { path = "../vendor-crates/nihav-vp6/nihav-codec-support" }
+nihav_duck = { path = "../vendor-crates/nihav-vp6/nihav-duck" }

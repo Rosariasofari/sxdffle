@@ -1,0 +1,67 @@
+name: SXDffle
+options:
+  bundleIdPrefix: com.sxd
+  deploymentTarget:
+    iOS: "14.0"
+  developmentLanguage: zh-Hans
+  createIntermediateGroups: true
+
+targets:
+  SXDffle:
+    type: application
+    platform: iOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: SXDffle
+        excludes:
+          - "Info.plist"
+          - "SXDffle-Bridging-Header.h"
+          - "Resources"
+    resources:
+      - path: SXDffle/Resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.sxd.sxdffle.ios
+        PRODUCT_NAME: SXDffle
+        INFOPLIST_FILE: SXDffle/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: SXDffle/SXDffle-Bridging-Header.h
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+        ENABLE_BITCODE: NO
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/RustLibs"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lsxdffle_ios"
+          - "-liconv"
+          - "-lz"
+          - "-lc++"
+          - "-framework"
+          - "Metal"
+          - "-framework"
+          - "QuartzCore"
+          - "-framework"
+          - "UIKit"
+          - "-framework"
+          - "Foundation"
+          - "-framework"
+          - "CoreFoundation"
+          - "-framework"
+          - "CoreGraphics"
+          - "-framework"
+          - "CoreText"
+          - "-framework"
+          - "CoreVideo"
+          - "-framework"
+          - "CoreMedia"
+          - "-framework"
+          - "CoreAudio"
+          - "-framework"
+          - "AudioToolbox"
+          - "-framework"
+          - "AVFoundation"
+          - "-framework"
+          - "Security"

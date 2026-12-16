@@ -5,3 +5,9 @@ sxdffle/.gradle/
 sxdffle/.kotlin/
 **/*.rs.bk
 *.log
+sxdffle-ios/target/
+ios/RustLibs/
+ios/build/
+ios/Payload/
+ios/SXDffle.xcodeproj/
+ios/*.ipa

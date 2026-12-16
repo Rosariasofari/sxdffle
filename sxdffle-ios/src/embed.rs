@@ -1,0 +1,963 @@
+//! SXDffle iOS 内嵌 Flash 宿主（GPU 线 / wgpu Metal）
+//!
+//! 与 Android `sxdffle/src/embed.rs` 同构：
+//!   · 独立渲染线程驱动 Player::tick / render / present；
+//!   · 渲染目标为 Swift 传入的 `CAMetalLayer`（wgpu SurfaceTargetUnsafe::CoreAnimationLayer）；
+//!   · 字体走 iOS 系统字体链，音频走 cpal（CoreAudio），网络走同一套 ruffle_frontend_utils；
+//!   · 其余宿主能力（ExternalInterface / 存储 / 视频 / 日志）与 Android 线保持一致。
+
+use std::ffi::c_void;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ruffle_common::duration::FloatDuration;
+use ruffle_core::backend::audio::NullAudioBackend;
+use ruffle_core::backend::navigator::{OwnedFuture, SocketMode};
+use ruffle_core::config::Letterbox;
+use ruffle_core::context::UpdateContext;
+use ruffle_core::events::{MouseButton, MouseWheelDelta, PlayerEvent};
+use ruffle_core::external::{ExternalInterfaceProvider, Value as ExternalValue};
+use ruffle_core::font::DefaultFont;
+use ruffle_core::{Player, PlayerBuilder, ViewportDimensions};
+use ruffle_frontend_utils::backends::audio::CpalAudioBackend;
+use ruffle_frontend_utils::backends::navigator::{ExternalNavigatorBackend, FutureSpawner};
+use ruffle_frontend_utils::backends::storage::DiskStorageBackend;
+use ruffle_frontend_utils::content::{ContentDescriptor, PlayingContent};
+use ruffle_render_wgpu::backend::WgpuRenderBackend;
+use ruffle_render_wgpu::target::SwapChainTarget;
+use url::Url;
+
+use crate::navigator::IosNavigatorInterface;
+use crate::trace::FileLogBackend;
+use crate::ui::IosUiBackend;
+
+// 状态码（Swift 侧轮询）
+pub const STATUS_INIT: i32 = 0;
+pub const STATUS_RUNNING: i32 = 1;
+pub const STATUS_FAILED: i32 = 2;
+pub const STATUS_STOPPED: i32 = 3;
+
+// 触摸阶段（Swift 侧常量一致）
+pub const PHASE_DOWN: u8 = 0;
+pub const PHASE_MOVE: u8 = 1;
+pub const PHASE_UP: u8 = 2;
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) struct PlayerId(pub(crate) i64);
+
+impl PlayerId {
+    pub(crate) fn new() -> Self {
+        static NEXT: AtomicI64 = AtomicI64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert!(id >= 0, "PlayerId overflowed!");
+        Self(id)
+    }
+}
+
+pub struct PlayerRunnable {
+    runnable: Option<async_task::Runnable<PlayerId>>,
+    spawn_thread: std::thread::ThreadId,
+}
+
+impl Drop for PlayerRunnable {
+    fn drop(&mut self) {
+        let Some(r) = self.runnable.take() else { return };
+        if std::thread::current().id() == self.spawn_thread {
+            drop(r);
+        } else {
+            std::mem::forget(r);
+            log::warn!("SXDffle iOS: 跨线程丢弃引擎任务，已泄漏以避免 panic");
+        }
+    }
+}
+
+impl PlayerRunnable {
+    pub(crate) fn from_runnable(runnable: async_task::Runnable<PlayerId>) -> Self {
+        Self {
+            runnable: Some(runnable),
+            spawn_thread: std::thread::current().id(),
+        }
+    }
+
+    pub(crate) fn run(mut self) {
+        if let Some(r) = self.runnable.take() {
+            r.run();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 启动参数
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, serde::Deserialize)]
+pub struct EmbedConfig {
+    pub swf_url: String,
+    #[serde(default)]
+    pub referer: String,
+    #[serde(default)]
+    pub cookie: String,
+    #[serde(default)]
+    pub flash_vars: String,
+    pub storage_dir: String,
+    #[serde(default)]
+    pub trace_output: Option<String>,
+    #[serde(default)]
+    pub log_path: String,
+    #[serde(default)]
+    pub viewport_scale: f64,
+    #[serde(default)]
+    pub stage_w: u32,
+    #[serde(default)]
+    pub stage_h: u32,
+    #[serde(default = "default_true")]
+    pub audio: bool,
+    #[serde(default = "default_true")]
+    pub external: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl EmbedConfig {
+    /// 与 Flash Player 一致的 flashvars 解析：按 `&` 切分并做 URL 解码。
+    fn parameters(&self) -> Vec<(String, String)> {
+        url::form_urlencoded::parse(self.flash_vars.as_bytes())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+
+    fn scale(&self) -> f64 {
+        if self.viewport_scale > 0.0 {
+            self.viewport_scale
+        } else {
+            1.0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 会话句柄
+// ---------------------------------------------------------------------------
+
+pub struct EmbedSession {
+    tx: Sender<EmbedMsg>,
+    status: Arc<AtomicI32>,
+    frames: Arc<AtomicU64>,
+    finished: Arc<AtomicBool>,
+    join: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl EmbedSession {
+    pub fn status(&self) -> i32 {
+        self.status.load(Ordering::Relaxed)
+    }
+
+    pub fn frame_count(&self) -> u64 {
+        self.frames.load(Ordering::Relaxed)
+    }
+
+    fn send(&self, msg: EmbedMsg) {
+        let _ = self.tx.send(msg);
+    }
+
+    /// 停止并等待渲染线程退出（最多等 2 秒，超时放弃 join 避免卡主线程）。
+    pub fn stop(&self) {
+        self.send(EmbedMsg::Stop);
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        while !self.finished.load(Ordering::Relaxed) {
+            if Instant::now() >= deadline {
+                log::error!("SXDffle iOS: 渲染线程 2s 内未退出，放弃 join");
+                if let Ok(mut g) = self.join.lock() {
+                    let _ = g.take();
+                }
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if let Ok(mut g) = self.join.lock() {
+            if let Some(h) = g.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    pub fn resize(&self, width: u32, height: u32) {
+        self.send(EmbedMsg::Resize { width, height });
+    }
+
+    pub fn touch(&self, phase: u8, x: f32, y: f32) {
+        self.send(EmbedMsg::Touch {
+            phase,
+            x: x as f64,
+            y: y as f64,
+        });
+    }
+
+    pub fn scroll(&self, dy: f32) {
+        self.send(EmbedMsg::Scroll { dy: dy as f64 });
+    }
+
+    pub fn key(&self, down: bool, tag: String) {
+        self.send(EmbedMsg::Key { down, tag });
+    }
+
+    pub fn set_zoom(&self, zoom: f32) {
+        self.send(EmbedMsg::SetZoom(zoom as f64));
+    }
+
+    pub fn set_stage_size(&self, w: u32, h: u32) {
+        self.send(EmbedMsg::SetStageSize(w, h));
+    }
+
+    pub fn set_render_paused(&self, paused: bool) {
+        self.send(EmbedMsg::SetRenderPaused(paused));
+    }
+
+    pub fn trim_memory_now(&self) {
+        self.send(EmbedMsg::TrimMemory);
+    }
+
+    /// 网页 JS → SWF ExternalInterface 回调（同步等待最多 300ms）。
+    pub fn external_call(&self, name: String, args: String) -> String {
+        let (reply, rx) = channel();
+        self.send(EmbedMsg::ExternalCallSync { name, args, reply });
+        rx.recv_timeout(Duration::from_millis(300))
+            .unwrap_or_else(|_| "null".to_string())
+    }
+}
+
+impl Drop for EmbedSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+enum EmbedMsg {
+    Task(PlayerRunnable),
+    Touch { phase: u8, x: f64, y: f64 },
+    Scroll { dy: f64 },
+    Key { down: bool, tag: String },
+    Resize { width: u32, height: u32 },
+    SetZoom(f64),
+    SetStageSize(u32, u32),
+    SetRenderPaused(bool),
+    ExternalCall { name: String, args: String },
+    ExternalCallSync { name: String, args: String, reply: Sender<String> },
+    TrimMemory,
+    Stop,
+}
+
+// ---------------------------------------------------------------------------
+// ExternalInterface
+// ---------------------------------------------------------------------------
+
+struct HostExternalInterface;
+
+fn should_log_external(name: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    static LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let map = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return true;
+    };
+    let now = Instant::now();
+    match guard.get(name) {
+        Some(t) if now.duration_since(*t) < Duration::from_secs(5) => false,
+        _ => {
+            guard.insert(name.to_string(), now);
+            true
+        }
+    }
+}
+
+impl ExternalInterfaceProvider for HostExternalInterface {
+    fn call_method(
+        &self,
+        _context: &mut UpdateContext<'_>,
+        name: &str,
+        args: &[ExternalValue],
+    ) -> ExternalValue {
+        if should_log_external(name) {
+            log::info!(
+                "SXDffle iOS: ExternalInterface.call({}, {} 个参数) -> undefined",
+                name,
+                args.len()
+            );
+        }
+        ExternalValue::Undefined
+    }
+
+    fn on_callback_available(&self, name: &str) {
+        log::info!("SXDffle iOS: 已注册回调 {}", name);
+    }
+
+    fn get_id(&self) -> Option<String> {
+        Some("sxdffle".to_string())
+    }
+}
+
+fn parse_external_args(json: &str) -> Vec<ExternalValue> {
+    fn conv(v: serde_json::Value) -> ExternalValue {
+        match v {
+            serde_json::Value::Null => ExternalValue::Null,
+            serde_json::Value::Bool(b) => ExternalValue::Bool(b),
+            serde_json::Value::Number(n) => ExternalValue::Number(n.as_f64().unwrap_or(0.0)),
+            serde_json::Value::String(s) => ExternalValue::String(s),
+            serde_json::Value::Array(a) => {
+                ExternalValue::List(a.into_iter().map(conv).collect())
+            }
+            serde_json::Value::Object(o) => {
+                ExternalValue::Object(o.into_iter().map(|(k, v)| (k, conv(v))).collect())
+            }
+        }
+    }
+    match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(serde_json::Value::Array(items)) => items.into_iter().map(conv).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn external_to_json(v: &ExternalValue) -> serde_json::Value {
+    match v {
+        ExternalValue::Undefined | ExternalValue::Null => serde_json::Value::Null,
+        ExternalValue::Bool(b) => serde_json::Value::Bool(*b),
+        ExternalValue::Number(n) => serde_json::Number::from_f64(*n)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        ExternalValue::String(s) => serde_json::Value::String(s.clone()),
+        ExternalValue::List(l) => {
+            serde_json::Value::Array(l.iter().map(external_to_json).collect())
+        }
+        ExternalValue::Object(o) => serde_json::Value::Object(
+            o.iter().map(|(k, v)| (k.clone(), external_to_json(v))).collect(),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 异步任务调度
+// ---------------------------------------------------------------------------
+
+struct EmbedExecutor {
+    tx: Sender<EmbedMsg>,
+    player_id: PlayerId,
+}
+
+impl<E: std::error::Error + 'static> FutureSpawner<E> for EmbedExecutor {
+    fn spawn(&self, future: OwnedFuture<(), E>) {
+        let future = async {
+            if let Err(e) = future.await {
+                log::error!("SXDffle iOS 异步错误: {}", e);
+            }
+        };
+
+        let tx = self.tx.clone();
+        let scheduler = move |task: async_task::Runnable<PlayerId>| {
+            let _ = tx.send(EmbedMsg::Task(PlayerRunnable::from_runnable(task)));
+        };
+
+        let (runnable, task) = async_task::Builder::new()
+            .metadata(self.player_id)
+            .spawn_local(|_| future, scheduler);
+        task.detach();
+        runnable.schedule();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 启动入口
+// ---------------------------------------------------------------------------
+
+pub fn start(config: EmbedConfig, layer: *mut c_void, width: u32, height: u32) -> Box<EmbedSession> {
+    let (tx, rx) = channel();
+    let status = Arc::new(AtomicI32::new(STATUS_INIT));
+    let frames = Arc::new(AtomicU64::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+    let thread_status = status.clone();
+    let thread_frames = frames.clone();
+    let thread_finished = finished.clone();
+    let thread_tx = tx.clone();
+
+    let handle = thread::Builder::new()
+        .name("sxdffle-embed".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                render_thread(
+                    config,
+                    layer,
+                    width,
+                    height,
+                    rx,
+                    thread_tx,
+                    thread_status.clone(),
+                    thread_frames,
+                )
+            }));
+            match result {
+                Ok(Ok(())) => {
+                    thread_status.store(STATUS_STOPPED, Ordering::Relaxed);
+                    log::info!("SXDffle iOS embed: 渲染线程正常退出");
+                }
+                Ok(Err(e)) => {
+                    thread_status.store(STATUS_FAILED, Ordering::Relaxed);
+                    log::error!("SXDffle iOS embed: 渲染线程失败: {}", e);
+                }
+                Err(_) => {
+                    thread_status.store(STATUS_FAILED, Ordering::Relaxed);
+                    log::error!("SXDffle iOS embed: 渲染线程 panic，已隔离");
+                }
+            }
+            thread_finished.store(true, Ordering::Release);
+        })
+        .expect("无法创建 sxdffle-embed 线程");
+
+    Box::new(EmbedSession {
+        tx,
+        status,
+        frames,
+        finished,
+        join: Mutex::new(Some(handle)),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 渲染线程主体
+// ---------------------------------------------------------------------------
+
+static NET_RT: std::sync::atomic::AtomicPtr<tokio::runtime::Runtime> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+fn net_runtime() -> &'static tokio::runtime::Runtime {
+    let cur = NET_RT.load(Ordering::Acquire);
+    if !cur.is_null() {
+        return unsafe { &*cur };
+    }
+    let rt = Box::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("sxdffle-net")
+            .build()
+            .expect("创建 tokio runtime 失败"),
+    );
+    let ptr = Box::into_raw(rt);
+    match NET_RT.compare_exchange(std::ptr::null_mut(), ptr, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => unsafe { &*ptr },
+        Err(existing) => {
+            drop(unsafe { Box::from_raw(ptr) });
+            unsafe { &*existing }
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn make_renderer(
+    layer: *mut c_void,
+    width: u32,
+    height: u32,
+) -> Result<WgpuRenderBackend<SwapChainTarget>, String> {
+    unsafe {
+        WgpuRenderBackend::<SwapChainTarget>::for_window_unsafe(
+            wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer),
+            (width.max(1), height.max(1)),
+            wgpu::Backends::METAL,
+            wgpu::PowerPreference::HighPerformance,
+            None,
+        )
+    }
+    .map_err(|e| format!("创建 wgpu(Metal) surface 失败: {e}"))
+}
+
+#[cfg(not(target_os = "ios"))]
+fn make_renderer(
+    _layer: *mut c_void,
+    _width: u32,
+    _height: u32,
+) -> Result<WgpuRenderBackend<SwapChainTarget>, String> {
+    Err("sxdffle-ios 只能在 iOS 上创建 Metal surface".into())
+}
+
+#[cfg(target_os = "ios")]
+fn recreate_surface(
+    renderer: &mut WgpuRenderBackend<SwapChainTarget>,
+    layer: *mut c_void,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    unsafe {
+        renderer
+            .recreate_surface_unsafe(
+                wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer),
+                (width.max(1), height.max(1)),
+            )
+            .map_err(|e| format!("重建 Metal surface 失败: {e}"))
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+fn recreate_surface(
+    _renderer: &mut WgpuRenderBackend<SwapChainTarget>,
+    _layer: *mut c_void,
+    _width: u32,
+    _height: u32,
+) -> Result<(), String> {
+    Err("sxdffle-ios 只能在 iOS 上重建 Metal surface".into())
+}
+
+fn render_thread(
+    config: EmbedConfig,
+    layer: *mut c_void,
+    width: u32,
+    height: u32,
+    rx: Receiver<EmbedMsg>,
+    tx: Sender<EmbedMsg>,
+    status: Arc<AtomicI32>,
+    frames: Arc<AtomicU64>,
+) -> Result<(), String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let rt = net_runtime();
+    let _rt_guard = rt.enter();
+
+    let (width, height) = (width.max(1), height.max(1));
+    let vp_scale = config.scale();
+    log::info!(
+        "SXDffle iOS embed: 启动 {}x{} viewport_scale={:.3} swf={}",
+        width,
+        height,
+        vp_scale,
+        config.swf_url
+    );
+
+    // 1. 渲染器：直接以 Swift 传入的 CAMetalLayer 作为 swapchain 目标
+    let mut renderer = make_renderer(layer, width, height)?;
+    log::info!("SXDffle iOS embed: wgpu(Metal) surface 就绪 {}x{}", width, height);
+
+    // 2. Player
+    let movie_url = Url::parse(&config.swf_url)
+        .or_else(|_| Url::parse("file://movie.swf"))
+        .map_err(|e| format!("SWF URL 非法: {e}"))?;
+
+    let referer_url = if config.referer.is_empty() {
+        None
+    } else {
+        Url::parse(&config.referer).ok()
+    };
+    let cookie = if config.cookie.is_empty() {
+        None
+    } else {
+        Some(config.cookie.clone())
+    };
+
+    let player_id = PlayerId::new();
+    let future_spawner = EmbedExecutor {
+        tx: tx.clone(),
+        player_id,
+    };
+
+    let navigator = ExternalNavigatorBackend::new(
+        movie_url.clone(),
+        referer_url.clone(),
+        cookie,
+        future_spawner,
+        None,
+        movie_url.scheme() == "https",
+        Default::default(),
+        SocketMode::Allow,
+        Rc::new(PlayingContent::DirectFile(ContentDescriptor::new_remote(
+            movie_url.clone(),
+        ))),
+        IosNavigatorInterface,
+    );
+
+    // HTTP 静态资源磁盘缓存（放在 Caches 下）
+    {
+        let cache_dir = std::path::Path::new(&config.storage_dir).join("httpcache");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let cache_dir = std::fs::canonicalize(&cache_dir).unwrap_or(cache_dir);
+        ruffle_frontend_utils::backends::navigator::set_http_cache_dir(cache_dir.clone());
+        log::info!("SXDffle iOS embed: HTTP 缓存目录 {}", cache_dir.display());
+    }
+
+    let mut builder = PlayerBuilder::new()
+        .with_ui(IosUiBackend::new())
+        .with_renderer(renderer)
+        .with_storage(Box::new(DiskStorageBackend::new(
+            config.storage_dir.clone().into(),
+        )))
+        .with_navigator(navigator)
+        .with_log(FileLogBackend::new(
+            config.trace_output.as_deref().map(std::path::Path::new),
+        ))
+        .with_video(ruffle_video_software::backend::SoftwareVideoBackend::new())
+        .with_max_execution_duration(Duration::from_secs(15));
+
+    if config.audio {
+        match CpalAudioBackend::new(None) {
+            Ok(audio) => builder = builder.with_audio(audio),
+            Err(e) => {
+                log::warn!("SXDffle iOS embed: 音频后端初始化失败: {e:?}，静音运行");
+                builder = builder.with_audio(NullAudioBackend::new());
+            }
+        }
+    } else {
+        log::warn!("SXDffle iOS embed: 音频已禁用（静音运行）");
+        builder = builder.with_audio(NullAudioBackend::new());
+    }
+
+    if config.external {
+        builder = builder.with_external_interface(Box::new(HostExternalInterface));
+    } else {
+        log::warn!("SXDffle iOS embed: ExternalInterface 已禁用");
+    }
+
+    let player = builder.build();
+
+    let mut zoom: f64 = 1.0;
+    let mut view_w = width;
+    let mut view_h = height;
+    let scale_factor = |_z: f64| vp_scale;
+    log::info!("SXDffle iOS embed: Player 构建完成");
+
+    // 3. 字体链
+    {
+        let mut p = player.lock().unwrap();
+        p.set_default_font(
+            DefaultFont::Sans,
+            vec![
+                "PingFang SC".into(),
+                "Hiragino Sans GB".into(),
+                "Heiti SC".into(),
+                "STHeiti".into(),
+                "Songti SC".into(),
+                "Arial Unicode MS".into(),
+                "Helvetica".into(),
+            ],
+        );
+        p.set_default_font(
+            DefaultFont::Serif,
+            vec!["Songti SC".into(), "STSong".into(), "PingFang SC".into()],
+        );
+        p.set_default_font(
+            DefaultFont::Typewriter,
+            vec!["Menlo".into(), "Courier".into(), "Courier New".into()],
+        );
+
+        // 4. 视口与画面适配
+        if config.stage_w > 0 && config.stage_h > 0 {
+            log::info!("SXDffle iOS embed: 使用 NoScale 模式（视口即舞台）");
+            p.set_scale_mode(ruffle_core::StageScaleMode::NoScale);
+        }
+        p.set_background_color(Some(ruffle_core::Color::from_rgb(0x000000, 255)));
+        p.set_letterbox(Letterbox::On);
+        p.set_viewport_dimensions(ViewportDimensions {
+            width: view_w,
+            height: view_h,
+            scale_factor: scale_factor(zoom),
+        });
+
+        // 5. 载入 SWF
+        let parameters = config.parameters();
+        log::info!("SXDffle iOS embed: flashVars 解析出 {} 项", parameters.len());
+        log::info!("SXDffle iOS embed: 开始加载 SWF {}", movie_url);
+        p.fetch_root_movie(movie_url.to_string(), parameters, Box::new(|_| {}));
+        p.set_is_playing(true);
+    }
+
+    status.store(STATUS_RUNNING, Ordering::Relaxed);
+    log::info!(
+        "SXDffle iOS embed: player 就绪，进入渲染循环 viewport={}x{} scale_factor={:.2}",
+        view_w,
+        view_h,
+        scale_factor(zoom)
+    );
+
+    let mut render_paused = false;
+    let mut last_frame = Instant::now() - Duration::from_millis(100);
+    let mut next_frame = Instant::now();
+    let mut last_present = Instant::now() - Duration::from_secs(1);
+    let mut last_logic_frames = 0usize;
+    let mut first_render = true;
+    let mut pending_stage: Option<(u32, u32)> = if config.stage_w > 0 && config.stage_h > 0 {
+        Some((config.stage_w, config.stage_h))
+    } else {
+        None
+    };
+    let mut stop_at: Option<Instant> = None;
+
+    loop {
+        // 6a. 排空消息队列
+        let mut quit = false;
+        loop {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    if !handle_msg(
+                        msg,
+                        &player,
+                        &mut render_paused,
+                        &mut zoom,
+                        &mut view_w,
+                        &mut view_h,
+                        &mut pending_stage,
+                        &mut stop_at,
+                        scale_factor,
+                        layer,
+                        &mut renderer,
+                    ) {
+                        quit = true;
+                        break;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    quit = true;
+                    break;
+                }
+            }
+        }
+        if quit {
+            break;
+        }
+
+        // 收尾等待：Stop 之后最多 6 秒，让在途请求自己结束
+        if let Some(t) = stop_at {
+            if Arc::strong_count(&player) <= 1 || t.elapsed() >= Duration::from_secs(6) {
+                log::info!(
+                    "SXDffle iOS embed: 收尾等待结束（{}ms）",
+                    t.elapsed().as_millis()
+                );
+                break;
+            }
+        }
+
+        // 6a-2. 舞台尺寸覆盖（等 SWF 真正加载完）
+        if let Some((tw, th)) = pending_stage {
+            let ready = player.lock().unwrap().movie_width() > 0;
+            if ready {
+                apply_stage_size(&player, tw, th);
+                pending_stage = None;
+            }
+        }
+
+        // 6b. tick / render
+        let now = Instant::now();
+        let dt_ms = now.duration_since(last_frame).as_micros() as f64 / 1000.0;
+        if dt_ms > 0.0
+            && stop_at.is_none()
+            && !(render_paused && now.duration_since(last_frame) < Duration::from_millis(120))
+        {
+            last_frame = now;
+            let mut p = player.lock().unwrap();
+            p.tick(FloatDuration::from_millis(dt_ms));
+            next_frame = now + p.time_til_next_frame();
+            let logic_frames_now = ruffle_core::run_frame_count();
+            let new_logic_frame = logic_frames_now != last_logic_frames;
+            // 渲染策略：有新逻辑帧就渲染，另加 100ms 心跳
+            let want_render =
+                new_logic_frame || (p.needs_render() && last_present.elapsed() >= Duration::from_millis(100));
+            if !render_paused && (want_render || first_render) {
+                last_logic_frames = logic_frames_now;
+                let t0 = Instant::now();
+                p.render();
+                frames.fetch_add(1, Ordering::Relaxed);
+                last_present = Instant::now();
+                if first_render {
+                    log::info!("SXDffle iOS embed: 首帧已渲染（{}ms）", t0.elapsed().as_millis());
+                    first_render = false;
+                }
+            }
+        }
+
+        // 6c. 睡到下一帧，或被新消息唤醒
+        let timeout = if stop_at.is_some() {
+            Duration::from_millis(30)
+        } else {
+            next_frame
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        };
+
+        match rx.recv_timeout(timeout) {
+            Ok(msg) => {
+                if !handle_msg(
+                    msg,
+                    &player,
+                    &mut render_paused,
+                    &mut zoom,
+                    &mut view_w,
+                    &mut view_h,
+                    &mut pending_stage,
+                    &mut stop_at,
+                    scale_factor,
+                    layer,
+                    &mut renderer,
+                ) {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    // 7. 收尾
+    let count_before = Arc::strong_count(&player);
+    log::info!("SXDffle iOS embed: 渲染循环结束，开始释放 player（引用计数={}）", count_before);
+    drop(player);
+    log::info!("SXDffle iOS embed: player 已释放");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 消息处理
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn handle_msg(
+    msg: EmbedMsg,
+    player: &Arc<Mutex<Player>>,
+    render_paused: &mut bool,
+    zoom: &mut f64,
+    view_w: &mut u32,
+    view_h: &mut u32,
+    pending_stage: &mut Option<(u32, u32)>,
+    stop_at: &mut Option<Instant>,
+    scale_factor: impl Fn(f64) -> f64,
+) -> bool {
+    match msg {
+        EmbedMsg::Stop => {
+            log::info!("SXDffle iOS embed: 收到停止指令，进入收尾等待");
+            player.lock().unwrap().set_is_playing(false);
+            *stop_at = Some(Instant::now());
+        }
+        EmbedMsg::Task(task) => {
+            // 不持锁：future 内部会自行 lock Player
+            task.run();
+        }
+        EmbedMsg::Touch { phase, x, y } => {
+            let event = match phase {
+                PHASE_DOWN => PlayerEvent::MouseDown {
+                    x,
+                    y,
+                    button: MouseButton::Left,
+                    index: None,
+                },
+                PHASE_MOVE => PlayerEvent::MouseMove { x, y },
+                _ => PlayerEvent::MouseUp {
+                    x,
+                    y,
+                    button: MouseButton::Left,
+                },
+            };
+            player.lock().unwrap().handle_event(event);
+        }
+        EmbedMsg::Scroll { dy } => {
+            player
+                .lock()
+                .unwrap()
+                .handle_event(PlayerEvent::MouseWheel {
+                    delta: MouseWheelDelta::Pixels(dy),
+                });
+        }
+        EmbedMsg::Key { down, tag } => {
+            log::debug!("SXDffle iOS embed: Key {} down={}", tag, down);
+        }
+        EmbedMsg::Resize { width, height } => {
+            let (w, h) = (width.max(1), height.max(1));
+            if w == *view_w && h == *view_h {
+                return true;
+            }
+            *view_w = w;
+            *view_h = h;
+            log::info!("SXDffle iOS embed: 尺寸变更 {}x{}", w, h);
+            player
+                .lock()
+                .unwrap()
+                .set_viewport_dimensions(ViewportDimensions {
+                    width: w,
+                    height: h,
+                    scale_factor: scale_factor(*zoom),
+                });
+        }
+        EmbedMsg::SetZoom(z) => {
+            let z = z.clamp(0.4, 4.0);
+            if (z - *zoom).abs() < f64::EPSILON {
+                return true;
+            }
+            *zoom = z;
+            log::info!("SXDffle iOS embed: 缩放 -> {:.2}x", z);
+            player
+                .lock()
+                .unwrap()
+                .set_viewport_dimensions(ViewportDimensions {
+                    width: *view_w,
+                    height: *view_h,
+                    scale_factor: scale_factor(z),
+                });
+        }
+        EmbedMsg::SetStageSize(w, h) => {
+            *pending_stage = if w == 0 || h == 0 {
+                Some((0, 0))
+            } else {
+                Some((w, h))
+            };
+        }
+        EmbedMsg::SetRenderPaused(paused) => {
+            *render_paused = paused;
+            log::info!("SXDffle iOS embed: 渲染暂停 = {}", paused);
+        }
+        EmbedMsg::TrimMemory => {
+            let mut p = player.lock().unwrap();
+            let (before, _) = p.gc_stats();
+            p.force_gc();
+            let (after, _) = p.gc_stats();
+            drop(p);
+            log::info!("SXDffle iOS embed: 系统内存紧张，强制 GC {} → {} 个对象", before, after);
+        }
+        EmbedMsg::ExternalCallSync { name, args, reply } => {
+            let values = parse_external_args(&args);
+            let mut p = player.lock().unwrap();
+            let result = p.call_internal_interface(&name, values);
+            let json = serde_json::to_string(&external_to_json(&result))
+                .unwrap_or_else(|_| "null".to_string());
+            let _ = reply.send(json);
+        }
+        EmbedMsg::ExternalCall { name, args } => {
+            let values = parse_external_args(&args);
+            let mut p = player.lock().unwrap();
+            let _ = p.call_internal_interface(&name, values);
+            log::info!("SXDffle iOS embed: JS 调用回调 {}", name);
+        }
+    }
+    true
+}
+
+/// 覆盖舞台尺寸并重建矩阵（set_movie_size 后必须 build_matrices）。
+fn apply_stage_size(player: &Arc<Mutex<Player>>, w: u32, h: u32) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let mut p = match player.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    p.mutate_with_update_context(|ctx| {
+        let stage = ctx.stage;
+        stage.set_movie_size(w, h);
+        stage.build_matrices(ctx);
+    });
+    log::info!("SXDffle iOS embed: 舞台尺寸 -> {}x{}", w, h);
+}
+
+// recreate_surface 预留给以后「切前后台重建 drawable」使用
+#[allow(dead_code)]
+fn _keep_recreate_used() {
+    let _ = recreate_surface as fn(&mut WgpuRenderBackend<SwapChainTarget>, *mut c_void, u32, u32) -> Result<(), String>;
+}

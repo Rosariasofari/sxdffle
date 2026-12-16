@@ -1,0 +1,44 @@
+name: iOS Build (unsigned IPA)
+
+on:
+  push:
+    branches: [ master, main, ios, "ios/**" ]
+    paths:
+      - "sxdffle-ios/**"
+      - "ios/**"
+      - "ruffle-mod/**"
+      - "vendor-crates/**"
+      - "gc-arena-sxd/**"
+      - ".github/workflows/ios-build.yml"
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable, aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sxdffle-ios
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Build unsigned IPA
+        run: bash ios/scripts/build_ios.sh
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SXDffle-unsigned-ipa
+          path: ios/SXDffle-unsigned.ipa
+          if-no-files-found: error

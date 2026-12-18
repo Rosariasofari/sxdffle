@@ -463,6 +463,15 @@ impl<E: std::error::Error + 'static> FutureSpawner<E> for EmbedExecutor {
 // 启动入口
 // ---------------------------------------------------------------------------
 
+/// 0.1.5：给 Swift 内存 HUD 用（C ABI 经 lib.rs 导出）。
+pub fn mem_rss_mb() -> u32 {
+    rss_mb().min(u32::MAX as u64) as u32
+}
+
+pub fn mem_avail_mb() -> u32 {
+    avail_mb().min(u32::MAX as u64) as u32
+}
+
 pub fn start(config: EmbedConfig, layer: *mut c_void, width: u32, height: u32) -> Box<EmbedSession> {
     configure_mimalloc();
     let layer = LayerPtr(layer);

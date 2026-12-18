@@ -3347,6 +3347,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "ttf-parser",
  "url",
  "wgpu",
 ]

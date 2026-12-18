@@ -28,6 +28,7 @@ rustls = { version = "0.23.45", default-features = false, features = ["ring", "s
 rustls-platform-verifier = "0.7.1"
 wgpu = "30.0.1"
 fontdb = "0.23"
+ttf-parser = "0.25.1"
 
 ruffle_common = { path = "../ruffle-mod/core/common" }
 ruffle_core = { path = "../ruffle-mod/core", features = [

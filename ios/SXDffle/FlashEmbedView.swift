@@ -7,6 +7,8 @@ final class FlashEmbedView: UIView {
     var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
 
     private let controller = FlashEmbedController()
+    private let memLabel = UILabel()
+    private var memTimer: Timer?
     private var started = false
     private var params: FlashEmbedParams?
     private var cookie: String = ""
@@ -16,6 +18,22 @@ final class FlashEmbedView: UIView {
         backgroundColor = .black
         isMultipleTouchEnabled = false
         metalLayer.contentsScale = UIScreen.main.scale
+
+        // 0.1.5：内存 HUD（对齐 Android 浏览器底部的 1.4G / 3.6G）
+        memLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        memLabel.textColor = .white
+        memLabel.backgroundColor = UIColor(white: 0, alpha: 0.45)
+        memLabel.layer.cornerRadius = 5
+        memLabel.layer.masksToBounds = true
+        memLabel.textAlignment = .center
+        memLabel.alpha = 0
+        memLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(memLabel)
+        NSLayoutConstraint.activate([
+            memLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            memLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            memLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 170),
+        ])
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -40,6 +58,27 @@ final class FlashEmbedView: UIView {
         let h = UInt32(max(1, bounds.height * scale))
         NSLog("SXDffle: embed start %ux%u scale=%.1f", w, h, scale)
         controller.start(params: params, cookie: cookie, layer: metalLayer, width: w, height: h, vpScale: scale)
+        memTimer?.invalidate()
+        memTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.updateMemoryHud()
+        }
+        updateMemoryHud()
+    }
+
+    private func updateMemoryHud() {
+        var rss: UInt32 = 0
+        var avail: UInt32 = 0
+        _ = sxd_embed_memory(&rss, &avail)
+        guard rss > 0 else { return }
+        memLabel.alpha = 1
+        memLabel.text = " 内存 \(rss)MB · 可用 \(avail)MB "
+        if avail < 100 {
+            memLabel.backgroundColor = UIColor(red: 0.75, green: 0.1, blue: 0.1, alpha: 0.75)
+        } else if avail < 200 {
+            memLabel.backgroundColor = UIColor(red: 0.75, green: 0.45, blue: 0.0, alpha: 0.75)
+        } else {
+            memLabel.backgroundColor = UIColor(white: 0, alpha: 0.45)
+        }
     }
 
     private func layoutMetalLayer() {
@@ -89,6 +128,8 @@ final class FlashEmbedView: UIView {
     func trimMemory() { controller.trimMemory() }
 
     func shutdown() {
+        memTimer?.invalidate()
+        memTimer = nil
         controller.stop()
         started = false
     }

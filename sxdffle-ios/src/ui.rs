@@ -75,6 +75,64 @@ const EXTRA_FONT_FILES: &[&str] = &[
     "/System/Library/Fonts/Supplemental/Heiti.ttc",
 ];
 
+/// 0.1.5：设备字体探针 —— 判断字体文件里的字形是否真的有轮廓。
+/// 没有轮廓的字形在 Ruffle 里会退化成“空白占位”，表现就是文字不显示。
+struct OutlineProbe {
+    ops: u32,
+}
+
+impl ttf_parser::OutlineBuilder for OutlineProbe {
+    fn move_to(&mut self, _x: f32, _y: f32) {
+        self.ops += 1;
+    }
+    fn line_to(&mut self, _x: f32, _y: f32) {
+        self.ops += 1;
+    }
+    fn quad_to(&mut self, _x1: f32, _y1: f32, _x: f32, _y: f32) {
+        self.ops += 1;
+    }
+    fn curve_to(&mut self, _x1: f32, _y1: f32, _x2: f32, _y2: f32, _x: f32, _y: f32) {
+        self.ops += 1;
+    }
+    fn close(&mut self) {}
+}
+
+fn probe_font(name: &str, bytes: &[u8], index: u32) {
+    match ttf_parser::Face::parse(bytes, index) {
+        Ok(face) => {
+            let mut info = String::new();
+            for ch in ['A', '中', '神', '仙'] {
+                let gid = face.glyph_index(ch);
+                let mut probe = OutlineProbe { ops: 0 };
+                let has_outline = match gid {
+                    Some(g) => face.outline_glyph(g, &mut probe).is_some(),
+                    None => false,
+                };
+                info.push_str(&format!(
+                    " '{}'=gid{:?} 轮廓{} 指令{}",
+                    ch,
+                    gid.map(|g| g.0),
+                    if has_outline { "有" } else { "无" },
+                    probe.ops
+                ));
+            }
+            log::info!(
+                "SXDffle 字体探针 \"{}\" index={} 字形数={} upem={} 可变={} :{}",
+                name,
+                index,
+                face.number_of_glyphs(),
+                face.units_per_em(),
+                face.is_variable(),
+                info
+            );
+        }
+        Err(e) => log::warn!(
+            "SXDffle 字体探针 \"{}\" index={} ttf 解析失败: {:?}",
+            name, index, e
+        ),
+    }
+}
+
 pub struct IosUiBackend {
     /// 复用 NullUiBackend 的其余行为，只覆盖字体相关方法
     inner: NullUiBackend,
@@ -102,6 +160,43 @@ impl IosUiBackend {
                 match fonts.load_font_file(file) {
                     Ok(()) => log::info!("SXDffle 字体文件 {}：+{} 个面", file, fonts.len() - before),
                     Err(e) => log::warn!("SXDffle 字体文件 {}：读取失败 {}", file, e),
+                }
+            }
+        }
+
+        // 0.1.5：iPad 上 Apple 按需下载的用户字体（如完整 PingFang.ttc）优先加载
+        // —— CoreText 有时指向 CorePrivate/PingFangUI.ttc（UI 变体），其轮廓不可用。
+        {
+            let base = "/var/mobile/Library/UserFonts/FontAssets";
+            let mut files: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(base) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        if let Ok(rd2) = std::fs::read_dir(&p) {
+                            for e2 in rd2.flatten() {
+                                files.push(e2.path());
+                            }
+                        }
+                    } else {
+                        files.push(p);
+                    }
+                }
+            }
+            files.sort();
+            for f in files {
+                let ext = f
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default();
+                if !matches!(ext.as_str(), "ttc" | "ttf" | "otf") {
+                    continue;
+                }
+                let before = fonts.len();
+                match fonts.load_font_file(&f) {
+                    Ok(()) => log::info!("SXDffle 用户字体 {}：+{} 个面", f.display(), fonts.len() - before),
+                    Err(e) => log::warn!("SXDffle 用户字体 {}：读取失败 {}", f.display(), e),
                 }
             }
         }

@@ -132,6 +132,18 @@ pub unsafe extern "C" fn sxd_embed_frame_count(handle: *mut c_void) -> u64 {
     session(handle).map(|s| s.frame_count()).unwrap_or(0)
 }
 
+/// 0.1.5：当前内存（RSS 与系统可用），单位 MB；Swift 内存 HUD 每 2 秒调用。
+#[no_mangle]
+pub unsafe extern "C" fn sxd_embed_memory(rss_mb: *mut u32, avail_mb: *mut u32) -> i32 {
+    if !rss_mb.is_null() {
+        *rss_mb = embed::mem_rss_mb();
+    }
+    if !avail_mb.is_null() {
+        *avail_mb = embed::mem_avail_mb();
+    }
+    0
+}
+
 /// 网页 JS → SWF ExternalInterface 回调，返回 JSON 字符串（需用 sxd_free_string 释放）。
 #[no_mangle]
 pub unsafe extern "C" fn sxd_embed_external_call(

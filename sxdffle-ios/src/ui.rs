@@ -284,6 +284,58 @@ impl IosUiBackend {
         None
     }
 
+    /// 0.1.7：这个字体面是否有真实字形轮廓（拿“中”或“A”试画一次）。
+    fn outline_ok(face: Option<&fontdb::FaceInfo>) -> bool {
+        let Some(face) = face else {
+            return false;
+        };
+        let Some(bytes) = Self::face_bytes(face) else {
+            return false;
+        };
+        let Ok(tt) = ttf_parser::Face::parse(bytes.as_slice(), face.index) else {
+            return false;
+        };
+        let Some(gid) = tt.glyph_index('中').or_else(|| tt.glyph_index('A')) else {
+            return false;
+        };
+        let mut probe = OutlineProbe { ops: 0 };
+        tt.outline_glyph(gid, &mut probe).is_some()
+    }
+
+    /// 0.1.7：按回退链找一个真的有轮廓的中文字体面。
+    fn pick_usable_face(
+        &self,
+        weight: fontdb::Weight,
+        style: fontdb::Style,
+    ) -> Option<fontdb::ID> {
+        for family in CJK_FALLBACKS {
+            let query = fontdb::Query {
+                families: &[fontdb::Family::Name(family)],
+                weight,
+                style,
+                ..Default::default()
+            };
+            if let Some(id) = self.fonts.query(&query) {
+                if Self::outline_ok(self.fonts.face(id)) {
+                    return Some(id);
+                }
+            }
+        }
+        for face in self.fonts.faces() {
+            let cjk_like = face.families.iter().any(|(f, _)| {
+                let l = f.to_lowercase();
+                l.contains("pingfang")
+                    || l.contains("hiragino")
+                    || l.contains("heiti")
+                    || l.contains("songti")
+            });
+            if cjk_like && Self::outline_ok(Some(face)) {
+                return Some(face.id);
+            }
+        }
+        None
+    }
+
     /// 取出字体字节数据（进程级共享）。
     ///
     /// 中文字体是 19MB 级别的文件，而一个页游会依次请求 Arial、宋体、黑体、
@@ -436,6 +488,29 @@ impl UiBackend for IosUiBackend {
             return;
         };
 
+        // 0.1.7：确认选中的字体面能给出真实字形轮廓（PingFangUI.ttc 这类 UI 变体可能没有）；
+        // 没有轮廓的字体会被 Ruffle 当成空白占位 —— 表现就是“文字不显示”。
+        let mut id = id;
+        if !Self::outline_ok(self.fonts.face(id)) {
+            if let Some(alt) = self.pick_usable_face(weight, style) {
+                let old_name = self
+                    .fonts
+                    .face(id)
+                    .map(|f| f.post_script_name.clone())
+                    .unwrap_or_default();
+                let new_name = self
+                    .fonts
+                    .face(alt)
+                    .map(|f| f.post_script_name.clone())
+                    .unwrap_or_default();
+                log::warn!(
+                    "SXDffle 设备字体 \"{}\" 的原选定面 \"{}\" 无字形轮廓 → 改用 \"{}\"",
+                    query.name, old_name, new_name
+                );
+                id = alt;
+            }
+        }
+
         let Some(face) = self.fonts.face(id) else {
             return;
         };
@@ -445,6 +520,7 @@ impl UiBackend for IosUiBackend {
             return;
         };
 
+        probe_font(&face.post_script_name, bytes.as_slice(), face.index);
         log::info!(
             "SXDffle 设备字体 \"{}\" → \"{}\"（{} 字节, 粗体={}, 斜体={}）",
             query.name,

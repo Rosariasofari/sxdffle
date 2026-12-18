@@ -805,6 +805,8 @@ fn render_thread(
     let mut last_full_gc = Instant::now();
     let mut last_mem_log = Instant::now();
     let mut last_maint = Instant::now() - Duration::from_secs(1);
+    let mut last_low_fallback = Instant::now() - Duration::from_secs(8);
+    let mut last_low_warn = Instant::now() - Duration::from_secs(30);
     let mut pump_batches: u64 = 0;
 
     loop {
@@ -941,18 +943,28 @@ fn render_thread(
                 (0, tex_count)
             };
             // 4) 系统可用内存告急（<200MB）：兜底全量逐出窗口 + 狠砍纹理 + 整堆 GC
+            //    0.1.7：**必须限频**。0.1.4-0.1.6 每秒都跑一次全量逐出+整堆 GC，
+            //    实测 23:02:34→23:03:22 每秒一次，重放 371→521 次/秒、渲染线程 2s
+            //    都退不出来（用户看到“黑屏但没断线”）。改为 8 秒冷却、整堆 GC 单独
+            //    限频 20 秒，并在日志里显式打出“低可用兜底”。
             let (mut wn, mut wb, mut xn, mut xl) = (0usize, 0usize, 0usize, 0usize);
-            if avail < 200 {
+            let mut did_fallback = false;
+            if avail < 200 && now.duration_since(last_low_fallback) >= Duration::from_secs(8) {
+                last_low_fallback = now;
+                did_fallback = true;
                 let (a, b) = p.evict_all_windows();
                 wn = a;
                 wb = b;
                 let (a2, b2) = p.release_textures_over_budget(64 * 1024 * 1024);
                 xn = a2;
                 xl = b2;
-                let _ = p.force_full_gc();
+                if now.duration_since(last_low_warn) >= Duration::from_secs(20) {
+                    last_low_warn = now;
+                    let _ = p.force_full_gc();
+                }
             }
             let (objs, _) = p.gc_stats();
-            if en + pn + tn + wn + xn > 0 || avail < 200 {
+            if en + pn + tn + wn + xn > 0 || did_fallback {
                 log::info!(
                     "SXDffle iOS embed: 内存维护 逐出窗口 {}部/{}MB · 摘库 {}部/{}MB · 纹理淘汰 {}张（仍持 {} 张，预算 300MB）· 低可用兜底(窗口 {}部/{}MB · 纹理 {}张 仍持 {} 张) · GC {} 对象 · RSS {}MB 可用 {}MB",
                     en, eb / (1024 * 1024), pn, pb / (1024 * 1024), tn, tleft,
@@ -975,13 +987,21 @@ fn render_thread(
                 ruffle_common::swf_store::swf_store_stats();
             let (bm_n, bm_b) = ruffle_core::bitmap::bitmap_data::bitmap_stats();
             let (tex_bytes, tex_count) = ruffle_render_wgpu::texture_gpu_stats();
+            let (slot_b, slot_n) = ruffle_core::Player::slot_bytes();
+            let arr_b = ruffle_core::Player::array_bytes();
+            let (str_n, str_b) = ruffle_core::Player::live_strings();
+            let (mesh_b, mesh_n) = ruffle_render_wgpu::mesh_gpu_stats();
+            let (pool_n, _pool_trim, _pool_trim_b) = ruffle_render_wgpu::texture_pool_stats();
+            let pool_live = ruffle_render_wgpu::texture_pool_live_bytes();
             log::info!(
-                "SXDffle iOS embed: 内存采样 RSS {}MB 可用 {}MB · GC {} 对象/slab {}MB · 电影字节 {}部/{}MB(已unload {}部) · SWF窗口 存储{} 映射{}MB 重放{}次/{}ms 逐出{}次/{}MB · 压缩落盘 {}部/{}MB · 位图 {}个/{}MB · GPU纹理 {}个/{}MB",
+                "SXDffle iOS embed: 内存采样 RSS {}MB 可用 {}MB · GC {} 对象/slab {}MB · 电影字节 {}部/{}MB(已unload {}部) · SWF窗口 存储{} 映射{}MB 重放{}次/{}ms 逐出{}次/{}MB · 压缩落盘 {}部/{}MB · 位图 {}个/{}MB · GPU纹理 {}个/{}MB · 槽位 {}个/{}MB · 数组 {}MB · 字符串 {}个/{}MB · mesh {}个/{}MB · 纹理池 {}个/{}MB",
                 rss_mb(), avail_mb(), objs, ruffle_core::Player::gc_slab_bytes() / (1024 * 1024),
                 mv_n, mv_b / (1024 * 1024), unloaded,
                 st_n, st_map / (1024 * 1024), st_replay, st_us / 1000,
                 st_evict, st_evict_b / (1024 * 1024),
-                pf, pb / (1024 * 1024), bm_n, bm_b / (1024 * 1024), tex_count, tex_bytes / (1024 * 1024)
+                pf, pb / (1024 * 1024), bm_n, bm_b / (1024 * 1024), tex_count, tex_bytes / (1024 * 1024),
+                slot_n, slot_b / (1024 * 1024), arr_b / (1024 * 1024), str_n, str_b / (1024 * 1024),
+                mesh_n, mesh_b / (1024 * 1024), pool_n, pool_live / (1024 * 1024)
             );
         }
 

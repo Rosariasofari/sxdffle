@@ -8,25 +8,27 @@ IOS_DIR="$ROOT/ios"
 RUST_DIR="$ROOT/sxdffle-ios"
 
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-if ! command -v cargo >/dev/null 2>&1; then
-  echo "cargo not found (install Rust: https://rustup.rs)" >&2
-  exit 1
-fi
 if ! command -v xcodegen >/dev/null 2>&1; then
   echo "xcodegen not found (brew install xcodegen)" >&2
   exit 1
 fi
 
-rustup +stable target add aarch64-apple-ios
-rustup +stable target list --installed
-echo "rustc: $(rustc +stable --version)"
-echo "sysroot: $(rustc +stable --print sysroot)"
-echo "toolchains: $(rustup toolchain list | tr '\n' ' ')"
-ls "$(rustc +stable --print sysroot)/lib/rustlib/" || true
+# 注意：macOS Intel runner 上 Homebrew 装了 rustc/cargo（1.98.0），会遮蔽 rustup 管理的工具链，
+# 直接用 `cargo` 会找不到 aarch64-apple-ios 的 core。统一用 `rustup run stable` 走正确的工具链。
+RUSTUP_BIN="$(command -v rustup || true)"
+if [ -z "$RUSTUP_BIN" ] && [ -x "$HOME/.cargo/bin/rustup" ]; then RUSTUP_BIN="$HOME/.cargo/bin/rustup"; fi
+if [ -z "$RUSTUP_BIN" ]; then echo "rustup not found" >&2; exit 1; fi
+echo "rustup: $RUSTUP_BIN"
+
+"$RUSTUP_BIN" target add --toolchain stable aarch64-apple-ios
+"$RUSTUP_BIN" run stable rustc --version
+echo "sysroot: $(""$RUSTUP_BIN" run stable rustc --print sysroot)"
+"$RUSTUP_BIN" run stable rustc --print sysroot | xargs -I{} ls {}/lib/rustlib || true
+"$RUSTUP_BIN" toolchain list || true
 
 echo "==> cargo build (aarch64-apple-ios, release)"
 cd "$RUST_DIR"
-cargo +stable build --release --target aarch64-apple-ios
+"$RUSTUP_BIN" run stable cargo build --release --target aarch64-apple-ios
 
 mkdir -p "$IOS_DIR/RustLibs"
 cp "target/aarch64-apple-ios/release/libsxdffle_ios.a" "$IOS_DIR/RustLibs/"

@@ -22,8 +22,9 @@ echo "rustup: $RUSTUP_BIN"
 
 "$RUSTUP_BIN" target add --toolchain stable aarch64-apple-ios
 "$RUSTUP_BIN" run stable rustc --version
-echo "sysroot: $(""$RUSTUP_BIN" run stable rustc --print sysroot)"
-"$RUSTUP_BIN" run stable rustc --print sysroot | xargs -I{} ls {}/lib/rustlib || true
+SYSROOT="$("$RUSTUP_BIN" run stable rustc --print sysroot)"
+echo "sysroot: $SYSROOT"
+ls "$SYSROOT/lib/rustlib" || true
 "$RUSTUP_BIN" toolchain list || true
 
 echo "==> cargo build (aarch64-apple-ios, release)"

@@ -25,12 +25,25 @@ jobs:
         with:
           targets: aarch64-apple-ios
 
+      - name: Rust target smoke test
+        run: |
+          set -x
+          SYSR="$(rustup run stable rustc --print sysroot)"
+          echo "sysroot=$SYSR"
+          ls -la "$SYSR/lib/rustlib/aarch64-apple-ios/lib" | head -20 || true
+          ls -la "$SYSR/lib/rustlib/aarch64-apple-ios" || true
+          echo 'pub fn f() {}' > /tmp/t.rs
+          rustup run stable rustc --target aarch64-apple-ios --crate-type lib /tmp/t.rs -o /tmp/t.rlib && echo TINY_RUSTC_OK
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: sxdffle-ios
 
       - name: Install xcodegen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install xcodegen
 
       - name: Rust diagnostics

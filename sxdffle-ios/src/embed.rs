@@ -51,6 +51,88 @@ pub const PHASE_DOWN: u8 = 0;
 pub const PHASE_MOVE: u8 = 1;
 pub const PHASE_UP: u8 = 2;
 
+// ---------------------------------------------------------------------------
+// 0.1.2：内存管理（对齐 Android GPU 线）
+// ---------------------------------------------------------------------------
+
+/// 当前进程常驻内存（MB）。iOS 取 mach_task_basic_info.resident_size；其他平台返回 0。
+fn rss_mb() -> u64 {
+    #[cfg(target_os = "ios")]
+    unsafe {
+        let mut info: libc::mach_task_basic_info = std::mem::zeroed();
+        let mut count: libc::mach_msg_type_number_t = libc::MACH_TASK_BASIC_INFO_COUNT;
+        let kr = libc::task_info(
+            libc::mach_task_self(),
+            libc::MACH_TASK_BASIC_INFO as libc::task_flavor_t,
+            &mut info as *mut _ as libc::task_info_t,
+            &mut count,
+        );
+        if kr == 0 {
+            (info.resident_size / (1024 * 1024)) as u64
+        } else {
+            0
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        0
+    }
+}
+
+/// App 还能用的内存（MB），来自 os_proc_available_memory（iOS 13+）；其他平台 0。
+fn avail_mb() -> u64 {
+    #[cfg(target_os = "ios")]
+    unsafe {
+        extern "C" {
+            fn os_proc_available_memory() -> usize;
+        }
+        (os_proc_available_memory() / (1024 * 1024)) as u64
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        0
+    }
+}
+
+/// mimalloc v3 选项编号（与 Android GPU 线一致；libmimalloc-sys 0.1.49 内置 v3）。
+mod mi_opt {
+    pub const PURGE_DELAY: i32 = 15;
+    pub const ARENA_PURGE_MULT: i32 = 24;
+    pub const PAGE_RECLAIM_ON_FREE: i32 = 35;
+}
+
+/// 关闭 mimalloc 的延迟归还（Android GPU 线同款，幂等）。
+fn configure_mimalloc() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    unsafe {
+        let delay = libmimalloc_sys::mi_option_get(mi_opt::PURGE_DELAY);
+        let mult = libmimalloc_sys::mi_option_get(mi_opt::ARENA_PURGE_MULT);
+        let reclaim = libmimalloc_sys::mi_option_get(mi_opt::PAGE_RECLAIM_ON_FREE);
+        if delay != 1000 || mult != 1 || reclaim != 0 {
+            log::warn!(
+                "SXDffle iOS mimalloc: 选项编号校验失败（purge_delay={} / arena_mult={} / reclaim={}，期望 1000/1/0），跳过调参",
+                delay,
+                mult,
+                reclaim
+            );
+            return;
+        }
+        libmimalloc_sys::mi_option_set(mi_opt::PURGE_DELAY, 0);
+        libmimalloc_sys::mi_option_set(mi_opt::ARENA_PURGE_MULT, 1);
+        libmimalloc_sys::mi_option_set(mi_opt::PAGE_RECLAIM_ON_FREE, 1);
+        log::info!(
+            "SXDffle iOS mimalloc: purge_delay {}→0ms · arena_purge_mult {}→1 · page_reclaim_on_free {}→1",
+            delay,
+            mult,
+            reclaim
+        );
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub(crate) struct PlayerId(pub(crate) i64);
 
@@ -382,6 +464,7 @@ impl<E: std::error::Error + 'static> FutureSpawner<E> for EmbedExecutor {
 // ---------------------------------------------------------------------------
 
 pub fn start(config: EmbedConfig, layer: *mut c_void, width: u32, height: u32) -> Box<EmbedSession> {
+    configure_mimalloc();
     let layer = LayerPtr(layer);
     let (tx, rx) = channel();
     let status = Arc::new(AtomicI32::new(STATUS_INIT));
@@ -542,6 +625,17 @@ fn render_thread(
         config.swf_url
     );
 
+    // 0.1.2：SWF 原始压缩字节落盘（窗口化重放）—— 与 Android GPU 线一致。
+    // 不设这个目录时，解压后的 SWF 字节全占匿名内存（上一版加载到 68MB+ 仍未止）。
+    {
+        let dir = std::path::PathBuf::from(&config.storage_dir);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            ruffle_common::swf_store::clear_cache_dir(&dir);
+            ruffle_common::swf_store::set_cache_dir(dir);
+            log::info!("SXDffle iOS embed: SWF 落盘缓存目录 {}", config.storage_dir);
+        }
+    }
+
     // 1. 渲染器：直接以 Swift 传入的 CAMetalLayer 作为 swapchain 目标
     let renderer = make_renderer(layer.0, width, height)?;
     log::info!("SXDffle iOS embed: wgpu(Metal) surface 就绪 {}x{}", width, height);
@@ -697,6 +791,11 @@ fn render_thread(
         None
     };
     let mut stop_at: Option<Instant> = None;
+    // 0.1.2：加载期 GC 泵 / 整堆兜底 / 内存采样（对齐 Android GPU 线）
+    let mut last_gc_pump = Instant::now() - Duration::from_millis(500);
+    let mut last_full_gc = Instant::now();
+    let mut last_mem_log = Instant::now();
+    let mut pump_batches: u64 = 0;
 
     loop {
         // 6a. 排空消息队列
@@ -761,6 +860,36 @@ fn render_thread(
             let mut p = player.lock().unwrap();
             p.tick(FloatDuration::from_millis(dt_ms));
             next_frame = now + p.time_til_next_frame();
+
+            // 0.1.2：加载期 GC 泵 —— 把回收摊进每帧，压住启动加载的对象洪峰
+            let loading = ruffle_core::sxd_watch::preload_depth() > 0;
+            if now.duration_since(last_gc_pump) >= Duration::from_millis(250) {
+                last_gc_pump = now;
+                let (c, _) = p.gc_stats();
+                if loading || c > 1_500_000 {
+                    let (b, a) = p.pump_gc(200_000.0);
+                    pump_batches += 1;
+                    if pump_batches % 8 == 1 {
+                        log::info!(
+                            "SXDffle iOS embed: GC 泵 {} → {} 个对象（加载中={} · RSS {}MB 可用 {}MB）",
+                            b, a, loading, rss_mb(), avail_mb()
+                        );
+                    }
+                }
+            }
+            // 0.1.2：整堆兜底 —— 对象数 >300 万且距上次 ≥8s 跑一轮
+            {
+                let (c, _) = p.gc_stats();
+                if c > 3_000_000 && now.duration_since(last_full_gc) >= Duration::from_secs(8) {
+                    last_full_gc = now;
+                    let t1 = Instant::now();
+                    let (b, a) = p.force_full_gc();
+                    log::info!(
+                        "SXDffle iOS embed: 整堆 GC {} → {} 个对象（{}ms · RSS {}MB 可用 {}MB）",
+                        b, a, t1.elapsed().as_millis(), rss_mb(), avail_mb()
+                    );
+                }
+            }
             let logic_frames_now = ruffle_core::run_frame_count();
             let new_logic_frame = logic_frames_now != last_logic_frames;
             // 渲染策略：有新逻辑帧就渲染，另加 100ms 心跳
@@ -777,6 +906,17 @@ fn render_thread(
                     first_render = false;
                 }
             }
+        }
+
+        // 0.1.2：每 5 秒打一行内存采样（RSS / 系统可用 / GC 对象 / SWF 落盘）
+        if now.duration_since(last_mem_log) >= Duration::from_secs(5) && stop_at.is_none() {
+            last_mem_log = now;
+            let (objs, _) = player.lock().unwrap().gc_stats();
+            let (pf, pb) = ruffle_common::swf_store::persist_stats();
+            log::info!(
+                "SXDffle iOS embed: 内存采样 RSS {}MB · 系统可用 {}MB · GC 对象 {} · SWF 落盘 {} 部/{}MB",
+                rss_mb(), avail_mb(), objs, pf, pb / (1024 * 1024)
+            );
         }
 
         // 6c. 睡到下一帧，或被新消息唤醒
@@ -916,12 +1056,19 @@ fn handle_msg(
             log::info!("SXDffle iOS embed: 渲染暂停 = {}", paused);
         }
         EmbedMsg::TrimMemory => {
+            let rss0 = rss_mb();
             let mut p = player.lock().unwrap();
             let (before, _) = p.gc_stats();
-            p.force_gc();
-            let (after, _) = p.gc_stats();
+            let (_b, after) = p.force_full_gc();
+            let swept = p.sweep_dead_movies();
             drop(p);
-            log::info!("SXDffle iOS embed: 系统内存紧张，强制 GC {} → {} 个对象", before, after);
+            // 0.1.2：把 mimalloc 手里完全空闲的页立刻还给系统（Android GPU 线同款）
+            unsafe { libmimalloc_sys::mi_collect(true) };
+            let rss1 = rss_mb();
+            log::info!(
+                "SXDffle iOS embed: 内存紧张回收 GC {} → {} 个对象 · 摘库 {:?} · RSS {} → {}MB · 可用 {}MB",
+                before, after, swept, rss0, rss1, avail_mb()
+            );
         }
         EmbedMsg::ExternalCallSync { name, args, reply } => {
             let values = parse_external_args(&args);

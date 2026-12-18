@@ -58,7 +58,19 @@ const CJK_FALLBACKS: &[&str] = &[
     "Songti SC",
     "STSong",
     "Arial Unicode MS",
-    "Helvetica",
+];
+
+/// 0.1.2：系统目录扫描不一定能拿到 CJK 字体（iPadOS 18 上实测全部回退到了 Helvetica），
+/// 这里对常见路径做显式尝试并打日志，便于下次在设备日志里定位。
+const EXTRA_FONT_FILES: &[&str] = &[
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/Supplemental/PingFang.ttc",
+    "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+    "/System/Library/Fonts/Core/PingFang.ttc",
+    "/System/Library/Fonts/LanguageSupport/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/Supplemental/Songti.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/Supplemental/Heiti.ttc",
 ];
 
 pub struct IosUiBackend {
@@ -74,14 +86,45 @@ impl IosUiBackend {
 
         for dir in SYSTEM_FONT_DIRS {
             if std::path::Path::new(dir).is_dir() {
+                let before = fonts.len();
                 fonts.load_fonts_dir(dir);
                 loaded_dirs += 1;
+                log::info!("SXDffle 字体目录 {}：+{} 个面", dir, fonts.len() - before);
+            } else {
+                log::info!("SXDffle 字体目录 {}：不存在", dir);
+            }
+        }
+        for file in EXTRA_FONT_FILES {
+            if std::path::Path::new(file).is_file() {
+                let before = fonts.len();
+                match fonts.load_font_file(file) {
+                    Ok(()) => log::info!("SXDffle 字体文件 {}：+{} 个面", file, fonts.len() - before),
+                    Err(e) => log::warn!("SXDffle 字体文件 {}：读取失败 {}", file, e),
+                }
             }
         }
 
+        let mut cjk: Vec<String> = Vec::new();
+        for face in fonts.faces() {
+            for (family, _) in &face.families {
+                let lower = family.to_lowercase();
+                if (lower.contains("pingfang")
+                    || lower.contains("heiti")
+                    || lower.contains("songti")
+                    || lower.contains("hiragino")
+                    || lower.contains("cjk")
+                    || lower.contains("source han")
+                    || lower.contains("noto sans sc"))
+                    && !cjk.contains(family)
+                {
+                    cjk.push(family.clone());
+                }
+            }
+        }
         log::info!(
-            "SXDffle 字体库就绪：扫描 {loaded_dirs} 个目录，载入 {} 个字体面",
-            fonts.len()
+            "SXDffle 字体库就绪：扫描 {loaded_dirs} 个目录，载入 {} 个字体面；CJK 家族 {:?}",
+            fonts.len(),
+            cjk
         );
 
         Self {

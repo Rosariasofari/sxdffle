@@ -53,10 +53,12 @@ const CJK_FALLBACKS: &[&str] = &[
     "PingFang HK",
     "PingFang TC",
     "Hiragino Sans GB",
+    "Hiragino Sans",
     "Heiti SC",
     "STHeiti",
     "Songti SC",
     "STSong",
+    "Hiragino Mincho ProN",
     "Arial Unicode MS",
 ];
 
@@ -80,7 +82,7 @@ pub struct IosUiBackend {
 }
 
 impl IosUiBackend {
-    pub fn new() -> Self {
+    pub fn new(storage_dir: &str) -> Self {
         let mut fonts = fontdb::Database::new();
         let mut loaded_dirs = 0usize;
 
@@ -100,6 +102,34 @@ impl IosUiBackend {
                 match fonts.load_font_file(file) {
                     Ok(()) => log::info!("SXDffle 字体文件 {}：+{} 个面", file, fonts.len() - before),
                     Err(e) => log::warn!("SXDffle 字体文件 {}：读取失败 {}", file, e),
+                }
+            }
+        }
+
+        // 0.1.3：Swift 侧用 CoreText 解析出的系统字体路径（Documents/fonts.txt）
+        // —— iPadOS 18 的 PingFang/Heiti 不在可扫描目录里，靠它拿到真实路径。
+        if let Some(docs) = std::path::Path::new(storage_dir).parent() {
+            let list = docs.join("fonts.txt");
+            if let Ok(text) = std::fs::read_to_string(&list) {
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let path = line.rsplit('\t').next().unwrap_or(line).trim();
+                    if std::path::Path::new(path).is_file() {
+                        let before = fonts.len();
+                        match fonts.load_font_file(path) {
+                            Ok(()) => log::info!(
+                                "SXDffle 字体(fonts.txt) {}：+{} 个面",
+                                path,
+                                fonts.len() - before
+                            ),
+                            Err(e) => log::warn!("SXDffle 字体(fonts.txt) {}：读取失败 {}", path, e),
+                        }
+                    } else {
+                        log::warn!("SXDffle 字体(fonts.txt) 路径不存在：{}", path);
+                    }
                 }
             }
         }
@@ -357,6 +387,6 @@ impl UiBackend for IosUiBackend {
 
 impl Default for IosUiBackend {
     fn default() -> Self {
-        Self::new()
+        Self::new("")
     }
 }

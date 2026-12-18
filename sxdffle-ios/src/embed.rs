@@ -687,7 +687,7 @@ fn render_thread(
     }
 
     let mut builder = PlayerBuilder::new()
-        .with_ui(IosUiBackend::new())
+        .with_ui(IosUiBackend::new(&config.storage_dir))
         .with_renderer(renderer)
         .with_storage(Box::new(DiskStorageBackend::new(
             config.storage_dir.clone().into(),
@@ -795,6 +795,7 @@ fn render_thread(
     let mut last_gc_pump = Instant::now() - Duration::from_millis(500);
     let mut last_full_gc = Instant::now();
     let mut last_mem_log = Instant::now();
+    let mut last_maint = Instant::now() - Duration::from_secs(1);
     let mut pump_batches: u64 = 0;
 
     loop {
@@ -908,14 +909,70 @@ fn render_thread(
             }
         }
 
-        // 0.1.2：每 5 秒打一行内存采样（RSS / 系统可用 / GC 对象 / SWF 落盘）
+        // 0.1.3：每秒内存维护 —— 对齐 Android GPU 线的「逐出解压窗口 / 摘库 / 纹理预算」三件套
+        if now.duration_since(last_maint) >= Duration::from_secs(1) && stop_at.is_none() {
+            last_maint = now;
+            let avail = avail_mb();
+            let mut p = player.lock().unwrap();
+            // 1) 逐出闲置 ≥3s 的电影解压窗口（读时按需重放，虚拟地址不变）
+            let (en, eb) = p.evict_resident_data(3);
+            // 2) 游戏已 unload 的库整条回收（限流 40 部/轮）
+            let unloaded = p.unloaded_movie_count();
+            let (pn, pb) = if unloaded > 0 {
+                p.purge_unloaded_movies(40)
+            } else {
+                (0, 0)
+            };
+            // 3) GPU 纹理硬预算 300MB（按最近绘制时间 LRU 淘汰，返回 (淘汰数, 仍持有数)）
+            const TEX_BUDGET: usize = 300 * 1024 * 1024;
+            let (tex_bytes, tex_count) = ruffle_render_wgpu::texture_gpu_stats();
+            let (tn, tleft) = if tex_bytes > TEX_BUDGET {
+                p.release_textures_over_budget(TEX_BUDGET)
+            } else {
+                (0, tex_count)
+            };
+            // 4) 系统可用内存告急（<200MB）：兜底全量逐出窗口 + 狠砍纹理 + 整堆 GC
+            let (mut wn, mut wb, mut xn, mut xl) = (0usize, 0usize, 0usize, 0usize);
+            if avail < 200 {
+                let (a, b) = p.evict_all_windows();
+                wn = a;
+                wb = b;
+                let (a2, b2) = p.release_textures_over_budget(64 * 1024 * 1024);
+                xn = a2;
+                xl = b2;
+                let _ = p.force_full_gc();
+            }
+            let (objs, _) = p.gc_stats();
+            if en + pn + tn + wn + xn > 0 || avail < 200 {
+                log::info!(
+                    "SXDffle iOS embed: 内存维护 逐出窗口 {}部/{}MB · 摘库 {}部/{}MB · 纹理淘汰 {}张（仍持 {} 张，预算 300MB）· 低可用兜底(窗口 {}部/{}MB · 纹理 {}张 仍持 {} 张) · GC {} 对象 · RSS {}MB 可用 {}MB",
+                    en, eb / (1024 * 1024), pn, pb / (1024 * 1024), tn, tleft,
+                    wn, wb / (1024 * 1024), xn, xl, objs, rss_mb(), avail
+                );
+            }
+        }
+
+        // 0.1.3：每 5 秒打一行详细内存采样
         if now.duration_since(last_mem_log) >= Duration::from_secs(5) && stop_at.is_none() {
             last_mem_log = now;
-            let (objs, _) = player.lock().unwrap().gc_stats();
+            let (objs, mv_n, mv_b, unloaded) = {
+                let p = player.lock().unwrap();
+                let (o, _) = p.gc_stats();
+                let (mn, mb) = p.movie_resident_stats();
+                (o, mn, mb, p.unloaded_movie_count())
+            };
             let (pf, pb) = ruffle_common::swf_store::persist_stats();
+            let (st_n, st_map, st_replay, st_us, st_evict, st_evict_b) =
+                ruffle_common::swf_store::swf_store_stats();
+            let (bm_n, bm_b) = ruffle_core::bitmap::bitmap_data::bitmap_stats();
+            let (tex_bytes, tex_count) = ruffle_render_wgpu::texture_gpu_stats();
             log::info!(
-                "SXDffle iOS embed: 内存采样 RSS {}MB · 系统可用 {}MB · GC 对象 {} · SWF 落盘 {} 部/{}MB",
-                rss_mb(), avail_mb(), objs, pf, pb / (1024 * 1024)
+                "SXDffle iOS embed: 内存采样 RSS {}MB 可用 {}MB · GC {} 对象/slab {}MB · 电影字节 {}部/{}MB(已unload {}部) · SWF窗口 存储{} 映射{}MB 重放{}次/{}ms 逐出{}次/{}MB · 压缩落盘 {}部/{}MB · 位图 {}个/{}MB · GPU纹理 {}个/{}MB",
+                rss_mb(), avail_mb(), objs, ruffle_core::Player::gc_slab_bytes() / (1024 * 1024),
+                mv_n, mv_b / (1024 * 1024), unloaded,
+                st_n, st_map / (1024 * 1024), st_replay, st_us / 1000,
+                st_evict, st_evict_b / (1024 * 1024),
+                pf, pb / (1024 * 1024), bm_n, bm_b / (1024 * 1024), tex_count, tex_bytes / (1024 * 1024)
             );
         }
 

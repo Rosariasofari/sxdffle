@@ -4,13 +4,32 @@ import WebKit
 final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
 
     private var webView: WKWebView!
+    private let chrome = UIView()
+    private let toolbar = UIView()
     private let urlField = UITextField()
     private let progressView = UIProgressView(progressViewStyle: .bar)
+    private let revealStrip = UIButton(type: .custom)
+    private var chromeHeight: NSLayoutConstraint?
     private let defaultURL = "http://s1520.sxd.zhizhuyx.3fangyuan.com/"
 
+    private var toolbarVisible = true
+    private var hideTimer: Timer?
     private var embedView: FlashEmbedView?
     private var embedCloseButton: UIButton?
     private var progressObservation: NSKeyValueObservation?
+    private var embedCSSRect: CGRect?
+    private var cssViewportWidth: CGFloat = 980
+    private var embedFullscreen = true
+
+    // 设置（UserDefaults，默认值与 Android 端一致）
+    private var autoHideToolbar: Bool {
+        return (UserDefaults.standard.object(forKey: "auto_hide_toolbar") as? Bool ?? true)
+    }
+    private var immersiveMode: Bool {
+        return UserDefaults.standard.bool(forKey: "immersive_mode")
+    }
+
+    override var prefersStatusBarHidden: Bool { return immersiveMode }
 
     // MARK: - Lifecycle
 
@@ -26,6 +45,12 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     deinit {
         NotificationCenter.default.removeObserver(self)
         progressObservation?.invalidate()
+        hideTimer?.invalidate()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        applyEmbedFrame()
     }
 
     // MARK: - WebView
@@ -34,9 +59,6 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
-        if #available(iOS 14.0, *) {
-            config.defaultWebpagePreferences.allowsContentJavaScript = true
-        }
         let ucc = config.userContentController
         ucc.add(self, name: "sxdffle")
         ucc.addUserScript(WKUserScript(source: Self.bridgeScript(), injectionTime: .atDocumentStart, forMainFrameOnly: false))
@@ -56,10 +78,13 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     }
 
     private func setupChrome() {
-        let toolbar = UIView()
+        chrome.translatesAutoresizingMaskIntoConstraints = false
+        chrome.backgroundColor = .secondarySystemBackground
+        chrome.clipsToBounds = true
+        view.addSubview(chrome)
+
         toolbar.translatesAutoresizingMaskIntoConstraints = false
-        toolbar.backgroundColor = .secondarySystemBackground
-        view.addSubview(toolbar)
+        chrome.addSubview(toolbar)
 
         let back = UIButton(type: .system)
         back.setTitle("◀", for: .normal)
@@ -89,7 +114,12 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         go.setTitle("前往", for: .normal)
         go.addTarget(self, action: #selector(goPressed), for: .touchUpInside)
 
-        let stack = UIStackView(arrangedSubviews: [back, forward, reload, urlField, go])
+        let settings = UIButton(type: .system)
+        settings.setTitle("⚙", for: .normal)
+        settings.titleLabel?.font = .systemFont(ofSize: 20)
+        settings.addTarget(self, action: #selector(openSettings), for: .touchUpInside)
+
+        let stack = UIStackView(arrangedSubviews: [back, forward, reload, urlField, go, settings])
         stack.axis = .horizontal
         stack.spacing = 6
         stack.alignment = .center
@@ -97,29 +127,42 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         toolbar.addSubview(stack)
 
         progressView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(progressView)
+        chrome.addSubview(progressView)
 
+        revealStrip.translatesAutoresizingMaskIntoConstraints = false
+        revealStrip.backgroundColor = .clear
+        revealStrip.addTarget(self, action: #selector(showChromeTapped), for: .touchUpInside)
+        view.addSubview(revealStrip)
+        revealStrip.isHidden = true
+
+        let ch = chrome.heightAnchor.constraint(equalToConstant: 46)
+        chromeHeight = ch
         let guide = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            toolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            toolbar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            toolbar.topAnchor.constraint(equalTo: guide.topAnchor),
+            chrome.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            chrome.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            chrome.topAnchor.constraint(equalTo: guide.topAnchor),
+            ch,
+            toolbar.leadingAnchor.constraint(equalTo: chrome.leadingAnchor),
+            toolbar.trailingAnchor.constraint(equalTo: chrome.trailingAnchor),
+            toolbar.topAnchor.constraint(equalTo: chrome.topAnchor),
             toolbar.heightAnchor.constraint(equalToConstant: 44),
-
             stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 6),
             stack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -6),
             stack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
             urlField.widthAnchor.constraint(greaterThanOrEqualToConstant: 160),
-
-            progressView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            progressView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            progressView.leadingAnchor.constraint(equalTo: chrome.leadingAnchor),
+            progressView.trailingAnchor.constraint(equalTo: chrome.trailingAnchor),
             progressView.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
             progressView.heightAnchor.constraint(equalToConstant: 2),
-
             webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            webView.topAnchor.constraint(equalTo: progressView.bottomAnchor),
+            webView.topAnchor.constraint(equalTo: chrome.bottomAnchor),
             webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            revealStrip.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            revealStrip.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            revealStrip.topAnchor.constraint(equalTo: guide.topAnchor),
+            revealStrip.heightAnchor.constraint(equalToConstant: 28),
         ])
 
         progressObservation = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] wv, _ in
@@ -129,6 +172,77 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
                 self.progressView.isHidden = wv.estimatedProgress >= 1.0
             }
         }
+        scheduleHide()
+    }
+
+    // MARK: - 顶栏显隐（对齐 Android：3 秒自动收起 / 顶部下拉唤出）
+
+    private func showChrome(animated: Bool) {
+        guard !toolbarVisible else { scheduleHide(); return }
+        toolbarVisible = true
+        chrome.alpha = 1
+        chromeHeight?.constant = 46
+        revealStrip.isHidden = true
+        if animated {
+            UIView.animate(withDuration: 0.2) { self.view.layoutIfNeeded() }
+        } else {
+            view.layoutIfNeeded()
+        }
+        scheduleHide()
+    }
+
+    private func hideChrome(animated: Bool) {
+        guard toolbarVisible, embedView == nil else { return }
+        toolbarVisible = false
+        urlField.resignFirstResponder()
+        chromeHeight?.constant = 0
+        revealStrip.isHidden = false
+        view.bringSubviewToFront(revealStrip)
+        if animated {
+            UIView.animate(withDuration: 0.25, animations: {
+                self.view.layoutIfNeeded()
+            }, completion: { _ in
+                if !self.toolbarVisible { self.chrome.alpha = 0 }
+            })
+        } else {
+            view.layoutIfNeeded()
+            chrome.alpha = 0
+        }
+    }
+
+    private func scheduleHide() {
+        hideTimer?.invalidate()
+        guard autoHideToolbar, embedView == nil, toolbarVisible else { return }
+        hideTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { [weak self] _ in
+            self?.hideChrome(animated: true)
+        }
+    }
+
+    private func cancelHide() {
+        hideTimer?.invalidate()
+        hideTimer = nil
+    }
+
+    @objc private func showChromeTapped() {
+        showChrome(animated: true)
+    }
+
+    // MARK: - 设置
+
+    @objc private func openSettings() {
+        let vc = SettingsViewController(onPCChange: { [weak self] _ in
+            self?.reloadPage()
+        }, onReload: { [weak self] in
+            self?.reloadPage()
+        })
+        let nav = UINavigationController(rootViewController: vc)
+        nav.modalPresentationStyle = .formSheet
+        present(nav, animated: true)
+    }
+
+    @objc private func settingsChanged() {
+        if autoHideToolbar { scheduleHide() } else { cancelHide(); showChrome(animated: false) }
+        setNeedsStatusBarAppearanceUpdate()
     }
 
     // MARK: - 资源
@@ -197,6 +311,11 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
 
     // MARK: - WKNavigationDelegate
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, preferences: WKWebpagePreferences, decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+        preferences.preferredContentMode = UserDefaults.standard.bool(forKey: "desktop_mode") ? .desktop : .mobile
+        decisionHandler(.allow, preferences)
+    }
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         progressView.isHidden = false
     }
@@ -206,6 +325,10 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
             urlField.text = url.absoluteString
             UserDefaults.standard.set(url.absoluteString, forKey: "last_url")
         }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        scheduleHide()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -244,11 +367,25 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
             NSLog("SXDffle [JS] %@", dict["msg"] as? String ?? "")
         case "promoteEntry":
             if let u = dict["url"] as? String { loadURL(u) }
+        case "embedRect":
+            let x = CGFloat((dict["x"] as? NSNumber)?.doubleValue ?? 0)
+            let y = CGFloat((dict["y"] as? NSNumber)?.doubleValue ?? 0)
+            let w = CGFloat((dict["w"] as? NSNumber)?.doubleValue ?? 0)
+            let h = CGFloat((dict["h"] as? NSNumber)?.doubleValue ?? 0)
+            if embedView != nil, !embedFullscreen, w > 1, h > 1 {
+                embedCSSRect = CGRect(x: x, y: y, width: w, height: h)
+                applyEmbedFrame()
+            }
         case "openEmbed", "open":
             let swf = dict["url"] as? String ?? ""
             let page = dict["page"] as? String ?? (webView.url?.absoluteString ?? "")
             let fv = dict["flashVars"] as? String ?? ""
-            openEmbed(swfUrl: swf, referer: page, flashVars: fv)
+            let x = CGFloat((dict["x"] as? NSNumber)?.doubleValue ?? 0)
+            let y = CGFloat((dict["y"] as? NSNumber)?.doubleValue ?? 0)
+            let w = CGFloat((dict["w"] as? NSNumber)?.doubleValue ?? 0)
+            let h = CGFloat((dict["h"] as? NSNumber)?.doubleValue ?? 0)
+            let inFrame = ((dict["inFrame"] as? NSNumber)?.intValue ?? 0) != 0
+            openEmbed(swfUrl: swf, referer: page, flashVars: fv, x: x, y: y, w: w, h: h, inFrame: inFrame)
         default:
             break
         }
@@ -256,30 +393,49 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
 
     // MARK: - 内嵌 Flash
 
-    private func openEmbed(swfUrl: String, referer: String, flashVars: String) {
-        NSLog("SXDffle: openEmbed url=%@ referer=%@ fv=%ld", swfUrl, referer, flashVars.count)
+    private func openEmbed(swfUrl: String, referer: String, flashVars: String, x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, inFrame: Bool) {
+        NSLog("SXDffle: openEmbed url=%@ rect=%.0f,%.0f %.0fx%.0f inFrame=%d", swfUrl, x, y, w, h, inFrame ? 1 : 0)
         guard !swfUrl.isEmpty, embedView == nil else { return }
-        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
-            let cookie = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-            DispatchQueue.main.async {
-                self?.presentEmbed(swfUrl: swfUrl, referer: referer, flashVars: flashVars, cookie: cookie)
+        webView.evaluateJavaScript("window.innerWidth") { [weak self] result, _ in
+            let cssWidth = CGFloat((result as? NSNumber)?.doubleValue ?? 980.0)
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+                let cookie = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                DispatchQueue.main.async {
+                    let full = inFrame || w < 1 || h < 1
+                    let rect = full ? nil : CGRect(x: x, y: y, width: w, height: h)
+                    self?.presentEmbed(swfUrl: swfUrl, referer: referer, flashVars: flashVars, cookie: cookie, cssRect: rect, cssWidth: max(1, cssWidth))
+                }
             }
         }
     }
 
-    private func presentEmbed(swfUrl: String, referer: String, flashVars: String, cookie: String) {
+    private func presentEmbed(swfUrl: String, referer: String, flashVars: String, cookie: String, cssRect: CGRect?, cssWidth: CGFloat) {
         guard embedView == nil else { return }
-        NSLog("SXDffle: presentEmbed cookie=%ld", cookie.count)
+        NSLog("SXDffle: presentEmbed cookie=%ld rect=%@", cookie.count, cssRect == nil ? "fullscreen" : "rect")
+        if let rect = cssRect {
+            embedFullscreen = false
+            embedCSSRect = rect
+            cssViewportWidth = cssWidth
+        } else {
+            embedFullscreen = true
+            embedCSSRect = nil
+        }
+
+        cancelHide()
         let embed = FlashEmbedView(frame: .zero)
-        embed.translatesAutoresizingMaskIntoConstraints = false
         embed.configure(params: FlashEmbedParams(swfUrl: swfUrl, referer: referer, flashVars: flashVars), cookie: cookie)
         view.addSubview(embed)
-        NSLayoutConstraint.activate([
-            embed.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            embed.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            embed.topAnchor.constraint(equalTo: view.topAnchor),
-            embed.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-        ])
+        if embedFullscreen {
+            embed.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                embed.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                embed.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                embed.topAnchor.constraint(equalTo: view.topAnchor),
+                embed.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            ])
+        } else {
+            embed.translatesAutoresizingMaskIntoConstraints = true
+        }
 
         let close = UIButton(type: .system)
         close.setTitle("返回网页", for: .normal)
@@ -288,16 +444,44 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         close.backgroundColor = UIColor(white: 0.0, alpha: 0.55)
         close.layer.cornerRadius = 8
         close.contentEdgeInsets = UIEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
-        close.translatesAutoresizingMaskIntoConstraints = false
         close.addTarget(self, action: #selector(closeEmbed), for: .touchUpInside)
         view.addSubview(close)
-        NSLayoutConstraint.activate([
-            close.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
-            close.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-        ])
 
         embedView = embed
         embedCloseButton = close
+        if embedFullscreen {
+            close.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                close.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+                close.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            ])
+        } else {
+            close.translatesAutoresizingMaskIntoConstraints = true
+        }
+
+        // 隐藏浏览器顶栏（内嵌期间）
+        toolbarVisible = false
+        chromeHeight?.constant = 0
+        chrome.alpha = 0
+        revealStrip.isHidden = true
+        view.layoutIfNeeded()
+        applyEmbedFrame()
+    }
+
+    private func applyEmbedFrame() {
+        guard let embed = embedView, !embedFullscreen, let cssRect = embedCSSRect, cssViewportWidth > 1 else { return }
+        let scale = webView.bounds.width / cssViewportWidth
+        let wx = webView.frame.minX + cssRect.minX * scale
+        let wy = webView.frame.minY + cssRect.minY * scale
+        let frame = CGRect(x: wx, y: wy, width: cssRect.width * scale, height: cssRect.height * scale)
+        embed.frame = frame
+        if let close = embedCloseButton {
+            close.sizeToFit()
+            var cf = close.frame
+            cf.origin.x = frame.minX + 6
+            cf.origin.y = frame.minY + 6
+            close.frame = cf
+        }
     }
 
     @objc private func closeEmbed() {
@@ -306,6 +490,13 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         embedView?.removeFromSuperview()
         embedCloseButton = nil
         embedView = nil
+        embedCSSRect = nil
+        embedFullscreen = true
+        chrome.alpha = 1
+        chromeHeight?.constant = 46
+        toolbarVisible = true
+        view.layoutIfNeeded()
+        scheduleHide()
     }
 
     // MARK: - 前后台 / 内存
@@ -314,6 +505,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(appDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         center.addObserver(self, selector: #selector(appWillEnterForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
+        center.addObserver(self, selector: #selector(settingsChanged), name: Notification.Name("sxd_settings_changed"), object: nil)
     }
 
     @objc private func appDidEnterBackground() {

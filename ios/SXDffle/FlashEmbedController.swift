@@ -32,7 +32,7 @@ final class FlashEmbedController {
             "viewport_scale": Double(vpScale),
             "stage_w": 0,
             "stage_h": 0,
-            "audio": true,
+            "audio": (UserDefaults.standard.object(forKey: "audio_enabled") as? Bool ?? true),
             "external": true,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: config),

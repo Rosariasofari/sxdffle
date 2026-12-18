@@ -17,14 +17,16 @@ if ! command -v xcodegen >/dev/null 2>&1; then
   exit 1
 fi
 
-rustup target add aarch64-apple-ios
-rustup target list --installed
-echo "rustc: $(rustc --version)"
-echo "sysroot: $(rustc --print sysroot)"
+rustup +stable target add aarch64-apple-ios
+rustup +stable target list --installed
+echo "rustc: $(rustc +stable --version)"
+echo "sysroot: $(rustc +stable --print sysroot)"
+echo "toolchains: $(rustup toolchain list | tr '\n' ' ')"
+ls "$(rustc +stable --print sysroot)/lib/rustlib/" || true
 
 echo "==> cargo build (aarch64-apple-ios, release)"
 cd "$RUST_DIR"
-cargo build --release --target aarch64-apple-ios
+cargo +stable build --release --target aarch64-apple-ios
 
 mkdir -p "$IOS_DIR/RustLibs"
 cp "target/aarch64-apple-ios/release/libsxdffle_ios.a" "$IOS_DIR/RustLibs/"

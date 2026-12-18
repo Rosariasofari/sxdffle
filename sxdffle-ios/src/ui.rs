@@ -201,9 +201,21 @@ impl IosUiBackend {
             }
         }
 
-        // 0.1.3：Swift 侧用 CoreText 解析出的系统字体路径（Documents/fonts.txt）
-        // —— iPadOS 18 的 PingFang/Heiti 不在可扫描目录里，靠它拿到真实路径。
+        // 0.1.3/0.1.8：Swift 侧用 CoreText 解析出的系统字体路径（Documents/fonts.txt）
+        // 以及缓存过的用户字体路径（Documents/sxd_font_paths.txt）。
+        // 0.1.8：加载顺序调整 —— 先加载 UserFonts 里的完整 PingFang（有轮廓），
+        // PingFangUI.ttc 与 HiraginoKakuKothic 等推迟，只有在没有可用中文字体面时才加载。
         if let Some(docs) = std::path::Path::new(storage_dir).parent() {
+            let mut paths: Vec<String> = Vec::new();
+            let known = docs.join("sxd_font_paths.txt");
+            if let Ok(text) = std::fs::read_to_string(&known) {
+                for line in text.lines() {
+                    let l = line.trim();
+                    if !l.is_empty() {
+                        paths.push(l.to_string());
+                    }
+                }
+            }
             let list = docs.join("fonts.txt");
             if let Ok(text) = std::fs::read_to_string(&list) {
                 for line in text.lines() {
@@ -212,20 +224,67 @@ impl IosUiBackend {
                         continue;
                     }
                     let path = line.rsplit('\t').next().unwrap_or(line).trim();
-                    if std::path::Path::new(path).is_file() {
-                        let before = fonts.len();
-                        match fonts.load_font_file(path) {
-                            Ok(()) => log::info!(
-                                "SXDffle 字体(fonts.txt) {}：+{} 个面",
-                                path,
-                                fonts.len() - before
-                            ),
-                            Err(e) => log::warn!("SXDffle 字体(fonts.txt) {}：读取失败 {}", path, e),
-                        }
-                    } else {
-                        log::warn!("SXDffle 字体(fonts.txt) 路径不存在：{}", path);
+                    if !paths.iter().any(|p| p == path) {
+                        paths.push(path.to_string());
                     }
                 }
+            }
+            let mut user_found: Vec<String> = Vec::new();
+            let mut deferred: Vec<String> = Vec::new();
+            for path in &paths {
+                if path.contains("PingFangUI.ttc")
+                    || path.contains("HiraginoKakuGothic")
+                    || path.contains("HiraginoMincho")
+                {
+                    deferred.push(path.clone());
+                    continue;
+                }
+                if path.contains("/UserFonts/") && !user_found.contains(path) {
+                    user_found.push(path.clone());
+                }
+                if !std::path::Path::new(path).is_file() {
+                    log::warn!("SXDffle 字体 路径不存在：{}", path);
+                    continue;
+                }
+                let before = fonts.len();
+                match fonts.load_font_file(path) {
+                    Ok(()) => log::info!("SXDffle 字体 {}：+{} 个面", path, fonts.len() - before),
+                    Err(e) => log::warn!("SXDffle 字体 {}：读取失败 {}", path, e),
+                }
+            }
+            // 没有可用中文字体面时，再把推迟的字体文件加载回来兜底
+            let mut has_cjk = false;
+            for face in fonts.faces() {
+                let cjk_like = face.families.iter().any(|(f, _)| {
+                    let l = f.to_lowercase();
+                    l.contains("pingfang")
+                        || l.contains("hiragino")
+                        || l.contains("heiti")
+                        || l.contains("songti")
+                        || l.contains("cjk")
+                });
+                if cjk_like && Self::outline_ok(Some(face)) {
+                    has_cjk = true;
+                    break;
+                }
+            }
+            if !has_cjk {
+                for path in &deferred {
+                    if !std::path::Path::new(path).is_file() {
+                        continue;
+                    }
+                    let before = fonts.len();
+                    match fonts.load_font_file(path) {
+                        Ok(()) => log::info!("SXDffle 字体(兜底) {}：+{} 个面", path, fonts.len() - before),
+                        Err(e) => log::warn!("SXDffle 字体(兜底) {}：读取失败 {}", path, e),
+                    }
+                }
+            } else if !deferred.is_empty() {
+                log::info!("SXDffle 字体：已有可画中文的字体面，跳过 {}", deferred.join(", "));
+            }
+            // 记住 UserFonts 路径，下次 CoreText 指向 PingFangUI 时也能用上完整字体
+            if !user_found.is_empty() {
+                let _ = std::fs::write(&known, user_found.join("\n"));
             }
         }
 
@@ -302,22 +361,25 @@ impl IosUiBackend {
         tt.outline_glyph(gid, &mut probe).is_some()
     }
 
-    /// 0.1.7：按回退链找一个真的有轮廓的中文字体面。
+    /// 0.1.7/0.1.8：按回退链找一个真的有轮廓的中文字体面。
+    /// 0.1.8：按“家族优先级”（PingFang SC → … → Hiragino Sans）逐族扫全部已加载面，
+    /// 不再只取 fontdb query 的第一个面 —— PingFangUI.ttc 的同名面没有轮廓，
+    /// 而 UserFonts 里完整 PingFang.ttc 的同名面有轮廓，需要能挑到后者。
     fn pick_usable_face(
         &self,
         weight: fontdb::Weight,
         style: fontdb::Style,
     ) -> Option<fontdb::ID> {
+        let _ = (weight, style);
         for family in CJK_FALLBACKS {
-            let query = fontdb::Query {
-                families: &[fontdb::Family::Name(family)],
-                weight,
-                style,
-                ..Default::default()
-            };
-            if let Some(id) = self.fonts.query(&query) {
-                if Self::outline_ok(self.fonts.face(id)) {
-                    return Some(id);
+            for face in self.fonts.faces() {
+                if face
+                    .families
+                    .iter()
+                    .any(|(f, _)| f.eq_ignore_ascii_case(family))
+                    && Self::outline_ok(Some(face))
+                {
+                    return Some(face.id);
                 }
             }
         }

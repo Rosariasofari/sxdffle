@@ -735,6 +735,71 @@ fn render_thread(
     let scale_factor = |_z: f64| vp_scale;
     log::info!("SXDffle iOS embed: Player 构建完成");
 
+    // 0.1.8：独立内存监视线程 —— 渲染线程卡在长 tick 里时也能每 5 秒出一次采样。
+    // 大部分统计是原子量（不拿 Player 锁）：slab/槽位/数组/字符串/mesh/纹理池/
+    // SWF 窗口/落盘/位图/GPU 纹理；GC 对象数等用 try_lock，拿不到就记 0。
+    let mon_stop = Arc::new(AtomicBool::new(false));
+    let mon_stop_thread = mon_stop.clone();
+    let mon_handle = thread::Builder::new()
+        .name("sxdffle-mon".into())
+        .spawn(move || {
+            let mut n: u64 = 0;
+            while !mon_stop_thread.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(500));
+                if mon_stop_thread.load(Ordering::Relaxed) {
+                    break;
+                }
+                n += 1;
+                // 0.1.8：每 1 秒回收孤儿解压窗口（库表已删但显示列表还挂着的存储）；
+                // 每 3 秒把 swfraw 落盘文件的页丢掉（读取重放会让它们驻留，Android 线实测 541MB）
+                if n % 2 == 0 {
+                    let (on, ob) = ruffle_common::swf_store::evict_orphan_stores();
+                    if ob > 0 {
+                        log::info!(
+                            "SXDffle iOS embed: 孤儿窗口逐出 {} 部/{}MB · RSS {}MB 可用 {}MB",
+                            on, ob / (1024 * 1024), rss_mb(), avail_mb()
+                        );
+                    }
+                }
+                if n % 6 == 0 {
+                    let (rn, rb) = ruffle_common::swf_store::repurge_raw();
+                    if rn > 0 {
+                        log::info!(
+                            "SXDffle iOS embed: raw 页回收 {} 份/{}MB · RSS {}MB 可用 {}MB",
+                            rn, rb / (1024 * 1024), rss_mb(), avail_mb()
+                        );
+                    }
+                }
+                if n % 10 != 0 {
+                    continue;
+                }
+                let (alloc_b, freed_b, heap_objs) = ruffle_core::heap_byte_stats_global();
+                let heap_live_mb = alloc_b.saturating_sub(freed_b) / (1024 * 1024);
+                let (pf, pb) = ruffle_common::swf_store::persist_stats();
+                let (st_n, st_map, st_replay, st_us, st_evict, st_evict_b) =
+                    ruffle_common::swf_store::swf_store_stats();
+                let (bm_n, bm_b) = ruffle_core::bitmap::bitmap_data::bitmap_stats();
+                let (tex_bytes, tex_count) = ruffle_render_wgpu::texture_gpu_stats();
+                let (slot_b, slot_n) = ruffle_core::Player::slot_bytes();
+                let arr_b = ruffle_core::Player::array_bytes();
+                let (str_n, str_b) = ruffle_core::Player::live_strings();
+                let (mesh_b, mesh_n) = ruffle_render_wgpu::mesh_gpu_stats();
+                let (pool_n, _pool_trim, _pool_trim_b) =
+                    ruffle_render_wgpu::texture_pool_stats();
+                let pool_live = ruffle_render_wgpu::texture_pool_live_bytes();
+                log::info!(
+                    "SXDffle iOS embed: 内存采样(监控) RSS {}MB 可用 {}MB · GC堆 {}MB/{}万对象 · slab {}MB · SWF窗口 存储{} 映射{}MB 重放{}次/{}ms 逐出{}次/{}MB · 压缩落盘 {}部/{}MB · 位图 {}个/{}MB · GPU纹理 {}个/{}MB · 槽位 {}个/{}MB · 数组 {}MB · 字符串 {}个/{}MB · mesh {}个/{}MB · 纹理池 {}个/{}MB",
+                    rss_mb(), avail_mb(), heap_live_mb, heap_objs / 10_000, ruffle_core::Player::gc_slab_bytes() / (1024 * 1024),
+                    st_n, st_map / (1024 * 1024), st_replay, st_us / 1000,
+                    st_evict, st_evict_b / (1024 * 1024),
+                    pf, pb / (1024 * 1024), bm_n, bm_b / (1024 * 1024), tex_count, tex_bytes / (1024 * 1024),
+                    slot_n, slot_b / (1024 * 1024), arr_b / (1024 * 1024), str_n, str_b / (1024 * 1024),
+                    mesh_n, mesh_b / (1024 * 1024), pool_n, pool_live / (1024 * 1024)
+                );
+            }
+        })
+        .ok();
+
     // 3. 字体链
     {
         let mut p = player.lock().unwrap();
@@ -958,6 +1023,8 @@ fn render_thread(
                 let (a2, b2) = p.release_textures_over_budget(64 * 1024 * 1024);
                 xn = a2;
                 xl = b2;
+                let _ = ruffle_common::swf_store::evict_orphan_stores();
+                let _ = ruffle_common::swf_store::repurge_raw();
                 if now.duration_since(last_low_warn) >= Duration::from_secs(20) {
                     last_low_warn = now;
                     let _ = p.force_full_gc();
@@ -973,37 +1040,7 @@ fn render_thread(
             }
         }
 
-        // 0.1.3：每 5 秒打一行详细内存采样
-        if now.duration_since(last_mem_log) >= Duration::from_secs(5) && stop_at.is_none() {
-            last_mem_log = now;
-            let (objs, mv_n, mv_b, unloaded) = {
-                let p = player.lock().unwrap();
-                let (o, _) = p.gc_stats();
-                let (mn, mb) = p.movie_resident_stats();
-                (o, mn, mb, p.unloaded_movie_count())
-            };
-            let (pf, pb) = ruffle_common::swf_store::persist_stats();
-            let (st_n, st_map, st_replay, st_us, st_evict, st_evict_b) =
-                ruffle_common::swf_store::swf_store_stats();
-            let (bm_n, bm_b) = ruffle_core::bitmap::bitmap_data::bitmap_stats();
-            let (tex_bytes, tex_count) = ruffle_render_wgpu::texture_gpu_stats();
-            let (slot_b, slot_n) = ruffle_core::Player::slot_bytes();
-            let arr_b = ruffle_core::Player::array_bytes();
-            let (str_n, str_b) = ruffle_core::Player::live_strings();
-            let (mesh_b, mesh_n) = ruffle_render_wgpu::mesh_gpu_stats();
-            let (pool_n, _pool_trim, _pool_trim_b) = ruffle_render_wgpu::texture_pool_stats();
-            let pool_live = ruffle_render_wgpu::texture_pool_live_bytes();
-            log::info!(
-                "SXDffle iOS embed: 内存采样 RSS {}MB 可用 {}MB · GC {} 对象/slab {}MB · 电影字节 {}部/{}MB(已unload {}部) · SWF窗口 存储{} 映射{}MB 重放{}次/{}ms 逐出{}次/{}MB · 压缩落盘 {}部/{}MB · 位图 {}个/{}MB · GPU纹理 {}个/{}MB · 槽位 {}个/{}MB · 数组 {}MB · 字符串 {}个/{}MB · mesh {}个/{}MB · 纹理池 {}个/{}MB",
-                rss_mb(), avail_mb(), objs, ruffle_core::Player::gc_slab_bytes() / (1024 * 1024),
-                mv_n, mv_b / (1024 * 1024), unloaded,
-                st_n, st_map / (1024 * 1024), st_replay, st_us / 1000,
-                st_evict, st_evict_b / (1024 * 1024),
-                pf, pb / (1024 * 1024), bm_n, bm_b / (1024 * 1024), tex_count, tex_bytes / (1024 * 1024),
-                slot_n, slot_b / (1024 * 1024), arr_b / (1024 * 1024), str_n, str_b / (1024 * 1024),
-                mesh_n, mesh_b / (1024 * 1024), pool_n, pool_live / (1024 * 1024)
-            );
-        }
+        // 0.1.8：内存采样移到独立监视线程（sxdffle-mon），这里不再打印。
 
         // 6c. 睡到下一帧，或被新消息唤醒
         let timeout = if stop_at.is_some() {
@@ -1036,6 +1073,10 @@ fn render_thread(
     }
 
     // 7. 收尾
+    mon_stop.store(true, Ordering::Relaxed);
+    if let Some(h) = mon_handle {
+        let _ = h.join();
+    }
     let count_before = Arc::strong_count(&player);
     log::info!("SXDffle iOS embed: 渲染循环结束，开始释放 player（引用计数={}）", count_before);
     drop(player);

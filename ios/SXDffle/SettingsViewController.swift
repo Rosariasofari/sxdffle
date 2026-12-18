@@ -40,22 +40,25 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
         return sw
     }
 
-    func numberOfSections(in tableView: UITableView) -> Int { return 3 }
+    func numberOfSections(in tableView: UITableView) -> Int { return 4 }
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        return section == 2 ? 1 : 2
+        if section == 2 { return 1 }
+        if section == 3 { return 2 }
+        return 2
     }
 
     func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
         switch section {
         case 0: return "浏览"
         case 1: return "界面"
-        default: return "页面"
+        case 2: return "页面"
+        default: return "关于"
         }
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
+        let cell = UITableViewCell(style: indexPath.section == 3 ? .value1 : .default, reuseIdentifier: nil)
         cell.selectionStyle = .none
         if indexPath.section == 0 && indexPath.row == 0 {
             cell.textLabel?.text = "PC 浏览（按 1280 宽排版）"
@@ -69,10 +72,17 @@ final class SettingsViewController: UIViewController, UITableViewDataSource, UIT
         } else if indexPath.section == 1 && indexPath.row == 1 {
             cell.textLabel?.text = "沉浸模式（隐藏状态栏）"
             cell.accessoryView = makeSwitch(boolValue("immersive_mode", false), action: #selector(immersiveChanged(_:)))
-        } else {
+        } else if indexPath.section == 2 {
             cell.textLabel?.text = "重新加载页面"
             cell.textLabel?.textColor = .systemBlue
             cell.selectionStyle = .default
+        } else if indexPath.row == 0 {
+            cell.textLabel?.text = "App 版本"
+            cell.detailTextLabel?.text = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")
+                + " (" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?") + ")"
+        } else {
+            cell.textLabel?.text = "引擎版本"
+            cell.detailTextLabel?.text = String(cString: sxd_build_tag())
         }
         return cell
     }

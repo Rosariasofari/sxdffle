@@ -66,6 +66,14 @@ final class FlashEmbedView: UIView {
     }
 
     private func updateMemoryHud() {
+        // 0.1.14：渲染线程 panic/失败后（多数是内存耗尽后 wgpu 报 Buffer invalid），
+        // 引擎已隔离、画面不会再动；这里把 HUD 直接换成提示，让人知道点 × 重进而不是干等。
+        if controller.status() == 2 {
+            memLabel.alpha = 1
+            memLabel.text = " 游戏已停止（内存不足）· 点 × 重进 "
+            memLabel.backgroundColor = UIColor(red: 0.75, green: 0.1, blue: 0.1, alpha: 0.92)
+            return
+        }
         var rss: UInt32 = 0
         var avail: UInt32 = 0
         _ = sxd_embed_memory(&rss, &avail)

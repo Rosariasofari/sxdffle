@@ -993,6 +993,7 @@ fn render_thread(
     let mut last_low_fallback = Instant::now() - Duration::from_secs(8);
     let mut last_low_warn = Instant::now() - Duration::from_secs(30);
     let mut last_mi_collect = Instant::now() - Duration::from_secs(15);
+    let mut last_cold_tex = Instant::now() - Duration::from_secs(10);
     let mut pump_batches: u64 = 0;
 
     loop {
@@ -1118,8 +1119,13 @@ fn render_thread(
             last_maint = now;
             let avail = avail_mb();
             let mut p = player.lock().unwrap();
-            // 1) 逐出闲置 ≥3s 的电影解压窗口（读时按需重放，虚拟地址不变）
-            let (en, eb) = p.evict_resident_data(3);
+            // 1) 逐出闲置电影解压窗口（读时按需重放，虚拟地址不变）；
+            //    0.1.14：可用 <350MB 时把闲置门槛从 3s 降到 1s，提前腾地方。
+            let (en, eb) = if avail < 350 {
+                p.evict_resident_data(1)
+            } else {
+                p.evict_resident_data(3)
+            };
             // 2) 游戏已 unload 的库整条回收（限流 40 部/轮）
             let unloaded = p.unloaded_movie_count();
             let (pn, pb) = if unloaded > 0 {
@@ -1127,14 +1133,45 @@ fn render_thread(
             } else {
                 (0, 0)
             };
-            // 3) GPU 纹理硬预算 300MB（按最近绘制时间 LRU 淘汰，返回 (淘汰数, 仍持有数)）
-            const TEX_BUDGET: usize = 300 * 1024 * 1024;
+            // 3) GPU 纹理硬预算（按最近绘制时间 LRU 淘汰，返回 (淘汰数, 仍持有数)）
+            //    0.1.14：300MB → 128MB（iPad 9 常驻纹理峰值已到 123-129MB；
+            //    300MB 预算等于完全不设防。注意 Android 线后来发现热预算会 churn，
+            //    这里同时加了下面的冷淘汰，128MB 先观察）。
+            const TEX_BUDGET: usize = 128 * 1024 * 1024;
             let (tex_bytes, tex_count) = ruffle_render_wgpu::texture_gpu_stats();
             let (tn, tleft) = if tex_bytes > TEX_BUDGET {
                 p.release_textures_over_budget(TEX_BUDGET)
             } else {
                 (0, tex_count)
             };
+            // 3b) 0.1.14：冷淘汰组合（对齐 Android 线 0.2613xx 收敛：冷片 / 从未绘制 / 闲置纹理）。
+            //     Android 实测「存活 4314 张里 2981 张从未被画过」；iOS 之前只按 300MB 预算，
+            //     这些从未画过的纹理永远不淘汰。
+            let (mut cold_n, mut cold_left, mut cold_kind) = (0usize, 0usize, "");
+            let load_bursting = ruffle_common::tag_utils::ms_since_last_swf_load() < 1500;
+            if !load_bursting && now.duration_since(last_cold_tex) >= Duration::from_secs(4) {
+                last_cold_tex = now;
+                let (nn, nleft) = p.release_never_drawn_textures();
+                let (cn, cleft) = p.release_cold_movie_textures(30);
+                if nn > 0 {
+                    cold_n += nn;
+                    cold_left = nleft;
+                    cold_kind = "未绘制";
+                }
+                if cn > 0 {
+                    cold_n += cn;
+                    cold_left = cleft;
+                    cold_kind = "冷片";
+                }
+                if avail < 350 {
+                    let (sn, sleft) = p.release_stale_textures(5);
+                    if sn > 0 {
+                        cold_n += sn;
+                        cold_left = sleft;
+                        cold_kind = "闲置5s";
+                    }
+                }
+            }
             // 4) 系统可用内存告急（<200MB）：兜底全量逐出窗口 + 狠砍纹理 + 整堆 GC
             //    0.1.7：**必须限频**。0.1.4-0.1.6 每秒都跑一次全量逐出+整堆 GC，
             //    实测 23:02:34→23:03:22 每秒一次，重放 371→521 次/秒、渲染线程 2s
@@ -1142,7 +1179,7 @@ fn render_thread(
             //    限频 20 秒，并在日志里显式打出“低可用兜底”。
             let (mut wn, mut wb, mut xn, mut xl) = (0usize, 0usize, 0usize, 0usize);
             let mut did_fallback = false;
-            if avail < 200 && now.duration_since(last_low_fallback) >= Duration::from_secs(8) {
+            if avail < 250 && now.duration_since(last_low_fallback) >= Duration::from_secs(8) {
                 last_low_fallback = now;
                 did_fallback = true;
                 let (a, b) = p.evict_all_windows();
@@ -1151,6 +1188,8 @@ fn render_thread(
                 let (a2, b2) = p.release_textures_over_budget(64 * 1024 * 1024);
                 xn = a2;
                 xl = b2;
+                let (nnd, _) = p.release_never_drawn_textures();
+                xn += nnd;
                 let _ = ruffle_common::swf_store::evict_orphan_stores();
                 let _ = ruffle_common::swf_store::repurge_raw();
                 if now.duration_since(last_low_warn) >= Duration::from_secs(20) {
@@ -1159,10 +1198,11 @@ fn render_thread(
                 }
             }
             let (objs, _) = p.gc_stats();
-            if en + pn + tn + wn + xn > 0 || did_fallback {
+            if en + pn + tn + wn + xn + cold_n > 0 || did_fallback {
                 log::info!(
-                    "SXDffle iOS embed: 内存维护 逐出窗口 {}部/{}MB · 摘库 {}部/{}MB · 纹理淘汰 {}张（仍持 {} 张，预算 300MB）· 低可用兜底(窗口 {}部/{}MB · 纹理 {}张 仍持 {} 张) · GC {} 对象 · RSS {}MB 可用 {}MB",
+                    "SXDffle iOS embed: 内存维护 逐出窗口 {}部/{}MB · 摘库 {}部/{}MB · 纹理淘汰 {}张（仍持 {} 张，预算 128MB）· 冷淘汰({}) {}张 仍持 {} 张 · 低可用兜底(窗口 {}部/{}MB · 纹理 {}张 仍持 {} 张) · GC {} 对象 · RSS {}MB 可用 {}MB",
                     en, eb / (1024 * 1024), pn, pb / (1024 * 1024), tn, tleft,
+                    cold_kind, cold_n, cold_left,
                     wn, wb / (1024 * 1024), xn, xl, objs, rss_mb(), avail
                 );
             }

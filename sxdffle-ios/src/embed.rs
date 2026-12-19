@@ -1177,23 +1177,20 @@ fn render_thread(
                     }
                 }
             }
-            // 0.1.11 已验证：对象数 >300 万且距上次 ≥8s 跑一轮整堆 GC
-            // 0.1.22：对象雪崩时 8s 冷却挡死了第二轮 —— 0.1.21 实测 19:00:01.859 整堆
-            // 3.53M→1.41M（494ms）后对象 1.1s 又到 3.41M、3.7s 到 7.02M，6.2s 时撞
-            // 1849MiB 被系统杀（整堆 494ms 没白干，是被冷却挡在后面）。雪崩期改用
-            // 「对象数 + 短冷却」：>3.6M 且距上次≥1s，或 >4.5M 且≥400ms 立即整堆。
+                        // 0.1.25/0.1.26：**删掉对象数触发的整堆 GC**。0.1.24（Pacing::DEFAULT）实测：
+            // 对象 1.5M↔3.0M 的锯齿是正常的增量周期（峰值≈2.05N 正是默认 pacing 的设计值）。
+            // 旧规则在 >3.0M 时又 force_full_gc → 5 次整堆 919/6110/5697/2827/1815ms，
+            // 其中两次 5–6 秒：从 Mark 中启动 Stop::Full 会把本轮做完后再完整跑一轮。
+            // 默认 pacing 已能自己完成回收 → 让增量跑，只在真正失控时兜底。
             {
                 let (c, _) = p.gc_stats();
                 let since_full = now.duration_since(last_full_gc);
-                let burst = (c > 3_600_000 && since_full >= Duration::from_secs(1))
-                    || (c > 4_500_000 && since_full >= Duration::from_millis(400));
-                if (c > 3_000_000 && since_full >= Duration::from_secs(8)) || burst {
+                if c > 5_000_000 && since_full >= Duration::from_secs(5) {
                     last_full_gc = now;
                     let t1 = Instant::now();
                     let (b, a) = p.force_full_gc();
                     log::info!(
-                        "SXDffle iOS embed: 整堆 GC{} {} → {} 个对象（{}ms · RSS {}MB 可用 {}MB）",
-                        if burst { "·雪崩" } else { "" },
+                        "SXDffle iOS embed: 整堆 GC·应急 {} → {} 个对象（{}ms · RSS {}MB 可用 {}MB）",
                         b, a, t1.elapsed().as_millis(), rss_mb(), avail_mb()
                     );
                 }

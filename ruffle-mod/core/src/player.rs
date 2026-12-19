@@ -3841,27 +3841,16 @@ impl PlayerBuilder {
                             self.fs_command_provider,
                         )
                     });
-                    // ---- GC 节奏调整（SXDffle）----
+                    // ---- GC 节奏（SXDffle 0.1.24 F1：恢复 gc-arena 默认值）----
                     //
-                    // gc-arena 默认是"低延迟"配置：mark_factor=0.1、
-                    // keep_factor=0.05，即每分配一份内存只做 1/10 的标记工作。
-                    // 页游每帧会 new 几千个临时对象（特效/战报/文本），
-                    // 回收速度长期跟不上分配速度，已死对象就堆在堆里 ——
-                    // 实测 300 万个 Gc 里很大一部分是"待 sweep"。
-                    //
-                    // 把工作因子提高 5~10 倍：一轮 GC 完成得更快，
-                    // 内存峰值下降；代价是每帧多花一点 CPU（实测可接受）。
-                    arena.metrics().set_pacing(gc_arena::metrics::Pacing {
-                        // 实测看战报时每帧会 new 12 万个对象，0.6 的回收速率
-                        // 仍然追不上（55 帧堆了 663 万个）。这里再提一档：
-                        // 目标是"回收速度 ≥ 分配速度"，代价是每帧多花 CPU。
-                        mark_factor: 2.0,
-                        trace_factor: 2.5,
-                        keep_factor: 1.5,
-                        drop_factor: 1.5,
-                        free_factor: 1.5,
-                        ..gc_arena::metrics::Pacing::DEFAULT
-                    });
+                    // 0.1.15–0.1.22 曾把工作因子提到 2.0/2.5/1.5/1.5/1.5（和 = 6.0），
+                    // 违反了 gc-arena 的不变量 mark_factor + trace_factor + keep_factor < 1.0
+                    // （metrics.rs:84-91）：因子是「还债的 credit」不是速度倍率——每个对象还 6 单位
+                    // 欠条，收集器就立刻还清去睡觉，一轮自动 GC 要等 ~6.5N 次分配才开始 sweep。
+                    // N=1.23M 时 9.2M 对象才能 sweep，而进程在 7.02M 就撞 1849MiB 被杀。
+                    // 恢复 DEFAULT（0.1/0.4/0.05/0.2/0.3, sleep 0.5）：每轮约 1.05N 分配、峰值 ~2.05N。
+                    // 详见 50-文档/研究/ruffle内存结构审计.md §2.3。
+                    arena.metrics().set_pacing(gc_arena::metrics::Pacing::DEFAULT);
                     arena
                 })),
             })

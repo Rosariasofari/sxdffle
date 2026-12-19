@@ -2,7 +2,7 @@
 # SXDffle iOS —— 基于 Ruffle 引擎的 iPad/iOS 原生 Flash 浏览器（GPU 线 / wgpu Metal）
 # 派生自 sxdffle（Android GPU 线），保留同一份 ruffle-mod 引擎源码与离线补丁
 name = "sxdffle-ios"
-version = "0.1.21"
+version = "0.1.22"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 

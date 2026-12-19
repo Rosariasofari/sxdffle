@@ -1200,10 +1200,12 @@ fn render_thread(
             //    0.1.14：300MB → 128MB（iPad 9 常驻纹理峰值已到 123-129MB；
             //    300MB 预算等于完全不设防。注意 Android 线后来发现热预算会 churn，
             //    这里同时加了下面的冷淘汰，128MB 先观察）。
-            const TEX_BUDGET: usize = 128 * 1024 * 1024;
+            // 0.1.20 M5：纹理预算按可用内存门控 —— 常态 128MB，avail<300MB 时收紧到 64MB，
+            // 只在压力态多撤，避免常态下无谓 churn（Android 0.2613xx 教训：热预算 churn 是存活量 15 倍）。
+            let tex_budget: usize = if avail < 300 { 64 * 1024 * 1024 } else { 128 * 1024 * 1024 };
             let (tex_bytes, tex_count) = ruffle_render_wgpu::texture_gpu_stats();
-            let (tn, tleft) = if tex_bytes > TEX_BUDGET {
-                p.release_textures_over_budget(TEX_BUDGET)
+            let (tn, tleft) = if tex_bytes > tex_budget {
+                p.release_textures_over_budget(tex_budget)
             } else {
                 (0, tex_count)
             };
@@ -1263,8 +1265,8 @@ fn render_thread(
             let (objs, _) = p.gc_stats();
             if en + pn + tn + wn + xn + cold_n > 0 || did_fallback {
                 log::info!(
-                    "SXDffle iOS embed: 内存维护 逐出窗口 {}部/{}MB · 摘库 {}部/{}MB · 纹理淘汰 {}张（仍持 {} 张，预算 128MB）· 冷淘汰({}) {}张 仍持 {} 张 · 低可用兜底(窗口 {}部/{}MB · 纹理 {}张 仍持 {} 张) · GC {} 对象 · RSS {}MB 可用 {}MB",
-                    en, eb / (1024 * 1024), pn, pb / (1024 * 1024), tn, tleft,
+                    "SXDffle iOS embed: 内存维护 逐出窗口 {}部/{}MB · 摘库 {}部/{}MB · 纹理淘汰 {}张（仍持 {} 张，预算 {}MB）· 冷淘汰({}) {}张 仍持 {} 张 · 低可用兜底(窗口 {}部/{}MB · 纹理 {}张 仍持 {} 张) · GC {} 对象 · RSS {}MB 可用 {}MB",
+                    en, eb / (1024 * 1024), pn, pb / (1024 * 1024), tn, tleft, tex_budget / (1024 * 1024),
                     cold_kind, cold_n, cold_left,
                     wn, wb / (1024 * 1024), xn, xl, objs, rss_mb(), avail
                 );

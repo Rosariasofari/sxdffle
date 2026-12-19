@@ -247,6 +247,8 @@ impl<'gc> BitmapData<'gc> {
         transparency: bool,
         pixels: Vec<Color>,
     ) -> Self {
+        // 0.1.20 §5-5：像素缓冲归「AS3位图」标签（此前落到当时阶段 AS3执行/帧Preload）。
+        let _sxd_tag = crate::alloc_tag::Guard::new(9);
         // SXDffle 0.261178：`new BitmapData(7774,1215)` 一次就是 37MB 清零 + 分配，
         // 战报里这种画布有十来个。这行数字决定要不要给它做懒分配。
         let _prof = crate::native_prof::Timer::new(4);
@@ -1210,6 +1212,8 @@ impl<'gc> BitmapRawData<'gc> {
             return 0;
         }
         self.pixels = Vec::new();
+        // 0.1.20 §5-4：同步扣减位图账本（原来漏扣，监控里的「位图 MB」不会降）。
+        self.byte_track.release();
         CPU_PIXELS_RELEASED.fetch_add(1, Ordering::Relaxed);
         CPU_PIXELS_BYTES.fetch_add(bytes, Ordering::Relaxed);
         bytes

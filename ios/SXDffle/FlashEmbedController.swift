@@ -51,6 +51,18 @@ final class FlashEmbedController {
         }
     }
 
+    /// 0.1.18：在后台线程等 Rust 收尾（旧 player 实测要 3.5s），不卡主线程；
+    /// 立刻清空 handle 防止重复 stop。Rust 侧 ENGINE_ACTIVE 保证新会话等旧线程退出。
+    func stopAsync() {
+        guard let h = handle else { return }
+        handle = nil
+        NSLog("SXDffle: stopAsync 开始")
+        DispatchQueue.global(qos: .userInitiated).async {
+            sxd_embed_stop(h)
+            NSLog("SXDffle: stopAsync 结束")
+        }
+    }
+
     func resize(width: UInt32, height: UInt32) {
         if let h = handle { sxd_embed_resize(h, width, height) }
     }

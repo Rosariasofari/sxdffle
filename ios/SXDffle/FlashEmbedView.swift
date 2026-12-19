@@ -138,13 +138,13 @@ final class FlashEmbedView: UIView {
     func shutdown() {
         memTimer?.invalidate()
         memTimer = nil
-        controller.stop()
+        controller.stopAsync()
         started = false
     }
 
     deinit {
         memTimer?.invalidate()
         memTimer = nil
-        controller.stop()
+        controller.stopAsync()
     }
 }

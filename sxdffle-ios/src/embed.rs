@@ -306,13 +306,13 @@ impl EmbedSession {
         let _ = self.tx.send(msg);
     }
 
-    /// 停止并等待渲染线程退出（最多等 2 秒，超时放弃 join 避免卡主线程）。
+    /// 停止并等待渲染线程退出（最多等 8 秒；旧 player 实测要 3.5 秒才释放）。
     pub fn stop(&self) {
         self.send(EmbedMsg::Stop);
-        let deadline = Instant::now() + Duration::from_millis(2000);
+        let deadline = Instant::now() + Duration::from_millis(8000);
         while !self.finished.load(Ordering::Relaxed) {
             if Instant::now() >= deadline {
-                log::error!("SXDffle iOS: 渲染线程 2s 内未退出，放弃 join");
+                log::error!("SXDffle iOS: 渲染线程 8s 内未退出，放弃 join");
                 if let Ok(mut g) = self.join.lock() {
                     let _ = g.take();
                 }
@@ -525,8 +525,25 @@ pub fn mem_avail_mb() -> u32 {
     avail_mb().min(u32::MAX as u64) as u32
 }
 
+/// 0.1.18：同一时刻只允许一个引擎线程。
+///
+/// 0.1.17 日志：关闭内嵌时 sxd_embed_stop 等 2 秒就放弃 join，而旧 player 实际要
+/// 3.5 秒才释放（17:11:12 停止 → 17:11:15 才 "player 已释放"）；期间再开新内嵌
+/// 就会出现两个引擎同时存在（双份内存）。这里让新 start 最多等旧线程 8 秒。
+static ENGINE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 pub fn start(config: EmbedConfig, layer: *mut c_void, width: u32, height: u32) -> Box<EmbedSession> {
     configure_mimalloc();
+    // 等上一个引擎线程完全退出（最多 8 秒）
+    let wait_until = Instant::now() + Duration::from_secs(8);
+    while ENGINE_ACTIVE.load(Ordering::Acquire) {
+        if Instant::now() >= wait_until {
+            log::error!("SXDffle iOS embed: 上一个引擎线程 8 秒内未退出，仍继续启动（可能短暂重叠）");
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    ENGINE_ACTIVE.store(true, Ordering::Release);
     let layer = LayerPtr(layer);
     let (tx, rx) = channel();
     let status = Arc::new(AtomicI32::new(STATUS_INIT));
@@ -566,6 +583,7 @@ pub fn start(config: EmbedConfig, layer: *mut c_void, width: u32, height: u32) -
                     log::error!("SXDffle iOS embed: 渲染线程 panic，已隔离");
                 }
             }
+            ENGINE_ACTIVE.store(false, Ordering::Release);
             thread_finished.store(true, Ordering::Release);
         })
         .expect("无法创建 sxdffle-embed 线程");
@@ -899,6 +917,34 @@ fn render_thread(
                     "SXDffle iOS embed: 大块归属(≥256KB) {}MB · {}",
                     tag_total / (1024 * 1024),
                     if tag_parts.is_empty() { "无".to_string() } else { tag_parts.join(" · ") }
+                );
+                // 0.1.18：小对象（<256KB）采样归属，1/64 抽样、×64 估算；
+                // 只列估算字节最多的前 8 个标签（样本数一并给出，便于对照 131072 槽负载）。
+                let smp_stats = crate::sampled_tag_stats();
+                let mut smp_items: Vec<(usize, usize, usize)> = smp_stats
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (sb, sn))| *sb > 0 && *sn > 0)
+                    .map(|(ti, (sb, sn))| (*sb, *sn, ti))
+                    .collect();
+                smp_items.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                let smp_total: usize = smp_items.iter().map(|(sb, _, _)| *sb).sum();
+                let smp_parts: Vec<String> = smp_items
+                    .iter()
+                    .take(8)
+                    .map(|(sb, sn, ti)| {
+                        format!(
+                            "{} {}MB/{}样本",
+                            tag_names.get(*ti).copied().unwrap_or("?"),
+                            sb / (1024 * 1024),
+                            sn
+                        )
+                    })
+                    .collect();
+                log::info!(
+                    "SXDffle iOS embed: 采样归属(<256KB, 1/64 估算) {}MB · {}",
+                    smp_total / (1024 * 1024),
+                    if smp_parts.is_empty() { "无".to_string() } else { smp_parts.join(" · ") }
                 );
                 let (s_chunks, s_cache, s_off, s_frames) = ruffle_render_wgpu::draw_stats();
                 let d_frames = s_frames.saturating_sub(prev_stats.3);

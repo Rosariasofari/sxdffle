@@ -103,6 +103,152 @@ pub fn large_tag_names() -> &'static [&'static str] {
     &ruffle_core::alloc_tag::NAMES
 }
 
+// ---- 0.1.18：小对象采样标签账本（<256KB，移植自 Android 线 0.261169）----
+//
+// 背景：≥256KB 的块由 large_mmap 块头记账（上面 LARGE_TAG_*），但 <256KB 的
+// 小对象没有块头 —— 给 64B 对象加 16B 头会膨胀 25%，不能直接套用。于是改成
+// 统计采样：每 64 次小分配抽 1 个，用固定哈希表记住「这块内存是哪个标签要的」，
+// 释放时按记录销账（释放时的当前标签与分配时不一致也不影响归因）。
+//
+// 比例：统一 1/64（Android 线实测 300 万活对象约占 131072 槽的 36%，
+// 16 格线性探测足够；iOS 当前 GC 堆约 138 万对象、小对象约 570MB，预计样本
+// 3~5 万个，负载 25%~40%）。不给 ≥1KB 单独开 1/32 是为了避免混合比例让日志
+// 估算失真、也省一半槽位；调用方把样本字节 ×64 得到估算值。
+//
+// allocator 内不可分配：全部是静态定长数组 + 原子/CAS，无 HashMap / Vec / 锁。
+const SAMPLE_SLOTS: usize = 1 << 17; // 131072 槽
+const SAMPLE_MASK: usize = SAMPLE_SLOTS - 1;
+const SAMPLE_SHIFT: u32 = 6; // 1/64
+const SAMPLE_SCALE: usize = 1 << SAMPLE_SHIFT;
+
+static SAMPLE_PTR: [std::sync::atomic::AtomicUsize; SAMPLE_SLOTS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; SAMPLE_SLOTS];
+static SAMPLE_VAL: [std::sync::atomic::AtomicU64; SAMPLE_SLOTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; SAMPLE_SLOTS];
+/// 每个 alloc_tag 的存活样本原始字节（需 ×SAMPLE_SCALE 换算为估算值）。
+static SAMPLE_BYTES: [std::sync::atomic::AtomicUsize; SXD_TAG_COUNT] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; SXD_TAG_COUNT];
+/// 每个 alloc_tag 的存活样本数。
+static SAMPLE_COUNTS: [std::sync::atomic::AtomicUsize; SXD_TAG_COUNT] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; SXD_TAG_COUNT];
+/// 采样表里当前存活样本总数（所有标签合计）。
+static SAMPLE_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    /// 线程局部采样计数器：比全局原子快，也不会因多线程抢同一 cache line 而抖。
+    static SAMPLE_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn sample_slot(ptr: usize) -> usize {
+    ((ptr >> 4) ^ (ptr >> 20)) & SAMPLE_MASK
+}
+
+/// 记录一次小分配。只有每 64 次命中时才读 alloc_tag，热路径只多一次 TLS 计数。
+#[inline]
+fn sample_alloc(ptr: *mut u8, size: usize) {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+    if ptr.is_null() || size == 0 || size >= LARGE_MMAP_THRESHOLD {
+        return;
+    }
+    let hit = SAMPLE_TICK.with(|c| {
+        let v = c.get().wrapping_add(1);
+        c.set(v);
+        v & ((1 << SAMPLE_SHIFT) - 1) == 0
+    });
+    if !hit {
+        return;
+    }
+    let tag = ruffle_core::alloc_tag::current();
+    let key = ptr as usize;
+    let packed = ((tag as u64 & 0xFF) << 32) | (size as u64 & 0xFFFF_FFFF);
+    let mut idx = sample_slot(key);
+    for _ in 0..16 {
+        let cur = SAMPLE_PTR[idx].load(Acquire);
+        if cur == 0 {
+            if SAMPLE_PTR[idx]
+                .compare_exchange(0, key, AcqRel, Relaxed)
+                .is_ok()
+            {
+                SAMPLE_VAL[idx].store(packed, Release);
+                let ti = tag as usize;
+                if ti < SXD_TAG_COUNT {
+                    SAMPLE_BYTES[ti].fetch_add(size, Relaxed);
+                    SAMPLE_COUNTS[ti].fetch_add(1, Relaxed);
+                }
+                SAMPLE_HITS.fetch_add(1, Relaxed);
+                return;
+            }
+        } else if cur == key {
+            // 同一地址的旧样本还在（极少见）：不重复记账。
+            return;
+        }
+        idx = (idx + 1) & SAMPLE_MASK;
+    }
+}
+
+/// 释放时查表销账；查不到（未采样/已被挤掉）直接返回。
+#[inline]
+fn sample_free(ptr: *mut u8) {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+    let key = ptr as usize;
+    if key == 0 {
+        return;
+    }
+    let mut idx = sample_slot(key);
+    for _ in 0..16 {
+        let cur = SAMPLE_PTR[idx].load(Acquire);
+        if cur == 0 {
+            return;
+        }
+        if cur == key {
+            let packed = SAMPLE_VAL[idx].load(Acquire);
+            if SAMPLE_PTR[idx]
+                .compare_exchange(key, 0, AcqRel, Acquire)
+                .is_ok()
+            {
+                // 不清 SAMPLE_VAL：槽位可能已被并发的 alloc 复用并写入新值，
+                // 留着旧值无害（只有 PTR 命中时才会读 VAL）。
+                let tag = (packed >> 32) as usize;
+                let size = (packed & 0xFFFF_FFFF) as usize;
+                if tag < SXD_TAG_COUNT {
+                    let _ = SAMPLE_BYTES[tag].fetch_update(Relaxed, Relaxed, |v| {
+                        Some(v.saturating_sub(size))
+                    });
+                    let _ = SAMPLE_COUNTS[tag].fetch_update(Relaxed, Relaxed, |v| {
+                        Some(v.saturating_sub(1))
+                    });
+                }
+                let _ = SAMPLE_HITS.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
+            }
+            return;
+        }
+        idx = (idx + 1) & SAMPLE_MASK;
+    }
+}
+
+/// 小对象（<256KB）采样账本：返回每个 alloc_tag 的 `(估算存活字节, 存活样本数)`。
+///
+/// 字节已按 1/64 放大（样本字节 × `SAMPLE_SCALE`）；样本数是采样表里实际
+/// 命中的槽位数，可用于判断采样量是否接近表容量（131072 槽）。
+pub fn sampled_tag_stats() -> Vec<(usize, usize)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = Vec::with_capacity(SXD_TAG_COUNT);
+    for i in 0..SXD_TAG_COUNT {
+        let raw = SAMPLE_BYTES[i].load(Relaxed);
+        out.push((
+            raw.saturating_mul(SAMPLE_SCALE),
+            SAMPLE_COUNTS[i].load(Relaxed),
+        ));
+    }
+    out
+}
+
+/// 采样表当前存活的样本总数（所有标签合计）；对照 131072 槽看负载。
+pub fn sampled_total_hits() -> usize {
+    SAMPLE_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(unix)]
 #[inline]
 fn large_mmap_ok(size: usize, align: usize) -> bool {
@@ -188,6 +334,7 @@ unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
         let p = unsafe { self.inner.alloc(layout) };
         if !p.is_null() {
             note_alloc(layout.size());
+            sample_alloc(p, layout.size());
         }
         p
     }
@@ -202,6 +349,7 @@ unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
         let p = unsafe { self.inner.alloc_zeroed(layout) };
         if !p.is_null() {
             note_alloc(layout.size());
+            sample_alloc(p, layout.size());
         }
         p
     }
@@ -210,6 +358,9 @@ unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
         if large_mmap_ok(layout.size(), layout.align()) {
             unsafe { large_mmap_free(ptr) };
             return;
+        }
+        if layout.size() < LARGE_MMAP_THRESHOLD {
+            sample_free(ptr);
         }
         unsafe { self.inner.dealloc(ptr, layout) };
     }
@@ -232,6 +383,10 @@ unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
         if !p.is_null() {
             note_free(layout.size());
             note_alloc(new_size);
+            if layout.size() < LARGE_MMAP_THRESHOLD {
+                sample_free(ptr);
+            }
+            sample_alloc(p, new_size);
         }
         p
     }

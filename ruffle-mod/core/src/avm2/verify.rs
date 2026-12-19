@@ -58,6 +58,14 @@ impl<'gc> ByteInfo<'gc> {
     }
 }
 
+/// 0.1.21 M4a：验证通过后释放的 ABC 原码字节累计（监控用）。
+pub static VERIFIED_CODE_FREED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub fn freed_code_bytes() -> usize {
+    VERIFIED_CODE_FREED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn verify_method<'gc>(
     activation: &mut Activation<'_, 'gc>,
     method: Method<'gc>,
@@ -83,7 +91,11 @@ pub fn verify_method<'gc>(
 
     use swf::extensions::ReadSwfExt;
 
-    if body.code.is_empty() {
+    // 0.1.21 M4a：验证成功后要释放 MethodBody 原码（执行只用 parsed_code），所以经 RefCell 借。
+    let code_guard = body.code.lock().unwrap();
+    let code: &[u8] = &code_guard;
+
+    if code.is_empty() {
         return Err(make_error_1043(activation));
     }
 
@@ -96,14 +108,14 @@ pub fn verify_method<'gc>(
 
     let mut worklist = vec![0];
 
-    let mut byte_info = vec![ByteInfo::NotYetReached; body.code.len()];
+    let mut byte_info = vec![ByteInfo::NotYetReached; code.len()];
     let mut seen_targets = HashSet::new();
 
-    let mut reader = Reader::new(&body.code);
+    let mut reader = Reader::new(code);
     while let Some(i) = worklist.pop() {
-        reader.seek_absolute(&body.code, i as usize);
+        reader.seek_absolute(code, i as usize);
         loop {
-            let previous_position = reader.pos(&body.code);
+            let previous_position = reader.pos(code);
 
             // We've already verified this chunk of code, let's not run the logic again
             if matches!(byte_info.get(previous_position), Some(ByteInfo::OpStart(_))) {
@@ -149,7 +161,7 @@ pub fn verify_method<'gc>(
                 }
             }
 
-            let new_position = reader.pos(&body.code) as i32;
+            let new_position = reader.pos(code) as i32;
 
             let mut check_target = |seen_targets: &HashSet<i32>, offs: i32, is_jump: bool| {
                 let target_position = if is_jump {
@@ -167,17 +179,17 @@ pub fn verify_method<'gc>(
                     return Err(make_error_1021(activation));
                 }
 
-                if target_position < 0 || target_position as usize >= body.code.len() {
+                if target_position < 0 || target_position as usize >= code.len() {
                     return Err(make_error_1021(activation));
                 }
 
                 // Ensure backwards jumps to not-yet-jumped-to code target a `Label` op
                 if !seen_targets.contains(&target_position) && offs < 0 {
-                    reader.seek_absolute(&body.code, target_position as usize);
+                    reader.seek_absolute(code, target_position as usize);
                     let read_op = reader.read_op();
 
                     // Seek back to the original position
-                    reader.seek_absolute(&body.code, new_position as usize);
+                    reader.seek_absolute(code, new_position as usize);
 
                     if !matches!(read_op, Ok(AbcOp::Label)) {
                         return Err(make_error_1021(activation));
@@ -400,7 +412,7 @@ pub fn verify_method<'gc>(
                 .copied();
 
             offs += 1;
-            if (exception.from_offset + offs) as usize >= body.code.len() {
+            if (exception.from_offset + offs) as usize >= code.len() {
                 return Err(make_error_1054(activation));
             }
         }
@@ -415,7 +427,7 @@ pub fn verify_method<'gc>(
                 .copied();
 
             offs += 1;
-            if (exception.to_offset + offs) as usize >= body.code.len() {
+            if (exception.to_offset + offs) as usize >= code.len() {
                 return Err(make_error_1054(activation));
             }
         }
@@ -530,6 +542,15 @@ pub fn verify_method<'gc>(
         && cap_bytes >= 64 * 1024
     {
         verified_code.shrink_to_fit();
+    }
+
+    // 0.1.21 M4a：验证成功 —— 执行只用 parsed_code，MethodBody 的原码副本可以释放
+    // （启动期 ABC 52MB 里 code 占 60–75%；每个方法首次执行时才验证，验证完就释放）。
+    drop(code_guard);
+    {
+        let mut c = body.code.lock().unwrap();
+        VERIFIED_CODE_FREED.fetch_add(c.len(), std::sync::atomic::Ordering::Relaxed);
+        *c = Vec::new();
     }
 
     Ok(VerifiedMethodInfo {

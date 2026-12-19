@@ -410,12 +410,12 @@ impl<'a> Reader<'a> {
             num_locals: self.read_u30()?,
             init_scope_depth: self.read_u30()?,
             max_scope_depth: self.read_u30()?,
-            code: {
+            code: std::sync::Mutex::new({
                 // Read the code data.
                 let code_len = self.read_u30()?;
                 // TODO: Avoid allocating a Vec.
                 self.read_slice(code_len as usize)?.to_vec()
-            },
+            }),
             exceptions: self.read_vec_with_len(Self::read_exception)?,
             traits: self.read_vec_with_len(Self::read_trait)?,
         })

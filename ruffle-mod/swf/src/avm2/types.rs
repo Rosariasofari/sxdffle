@@ -130,16 +130,46 @@ pub struct MethodParam {
     pub default_value: Option<DefaultValue>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct MethodBody {
     pub method: Index<Method>,
     pub max_stack: u32,
     pub num_locals: u32,
     pub init_scope_depth: u32,
     pub max_scope_depth: u32,
-    pub code: Vec<u8>,
+    /// 0.1.21 M4a：验证通过后 MethodBody 的原码会被清空（执行只用 verified parsed_code），
+    /// 所以用 Mutex 以便运行时释放（ABC 的 code 占启动期 ABC 52MB 的 60–75%）。
+    pub code: std::sync::Mutex<Vec<u8>>,
     pub exceptions: Vec<Exception>,
     pub traits: Vec<Trait>,
+}
+
+impl Clone for MethodBody {
+    fn clone(&self) -> Self {
+        Self {
+            method: self.method,
+            max_stack: self.max_stack,
+            num_locals: self.num_locals,
+            init_scope_depth: self.init_scope_depth,
+            max_scope_depth: self.max_scope_depth,
+            code: std::sync::Mutex::new(self.code.lock().unwrap().clone()),
+            exceptions: self.exceptions.clone(),
+            traits: self.traits.clone(),
+        }
+    }
+}
+
+impl PartialEq for MethodBody {
+    fn eq(&self, other: &Self) -> bool {
+        self.method == other.method
+            && self.max_stack == other.max_stack
+            && self.num_locals == other.num_locals
+            && self.init_scope_depth == other.init_scope_depth
+            && self.max_scope_depth == other.max_scope_depth
+            && *self.code.lock().unwrap() == *other.code.lock().unwrap()
+            && self.exceptions == other.exceptions
+            && self.traits == other.traits
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

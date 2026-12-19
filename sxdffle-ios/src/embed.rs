@@ -891,8 +891,9 @@ fn render_thread(
                 let (rs_total, rs_mn, rs_mb, rs_hn, rs_hb, rs_bn, rs_bb, rs_max) =
                     ruffle_common::swf_store::region_stats();
                 let (raw_n, raw_b) = ruffle_common::swf_store::raw_file_stats();
+                let abc_freed_mb = ruffle_core::abc_code_freed_bytes() / (1024 * 1024);
                 log::info!(
-                    "SXDffle iOS embed: SWF窗口(活) {}部 · Mapped {}部/驻留{}MB(最大{}MB) · Heap {}部/{}MB · Borrowed {}部/{}MB · 落盘(活) {}份/{}MB",
+                    "SXDffle iOS embed: SWF窗口(活) {}部 · Mapped {}部/驻留{}MB(最大{}MB) · Heap {}部/{}MB · Borrowed {}部/{}MB · 落盘(活) {}份/{}MB · ABC原码已释放 {}MB",
                     rs_total,
                     rs_mn,
                     rs_mb / (1024 * 1024),
@@ -902,7 +903,8 @@ fn render_thread(
                     rs_bn,
                     rs_bb / (1024 * 1024),
                     raw_n,
-                    raw_b / (1024 * 1024)
+                    raw_b / (1024 * 1024),
+                    abc_freed_mb
                 );
                 let bs = crate::alloc_bucket_stats();                let total_b: usize = bs.iter().map(|(b, _)| *b).sum();
                 let parts: Vec<String> = bs

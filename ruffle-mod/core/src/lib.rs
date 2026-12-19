@@ -157,3 +157,8 @@ pub fn heap_byte_stats_global() -> (usize, usize, usize) {
 pub fn swf_load_stats() -> (usize, usize, usize) {
     ruffle_common::tag_utils::swf_load_stats()
 }
+
+/// 0.1.21 M4a：验证通过后释放的 ABC 原码字节累计（iOS 监控用）。
+pub fn abc_code_freed_bytes() -> usize {
+    crate::avm2::verify::freed_code_bytes()
+}

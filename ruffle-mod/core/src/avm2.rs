@@ -83,7 +83,7 @@ mod stubs;
 mod traits;
 mod value;
 pub mod vector;
-mod verify;
+pub(crate) mod verify;
 mod vtable;
 
 pub use crate::avm2::activation::Activation;

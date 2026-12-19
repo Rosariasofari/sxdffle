@@ -496,8 +496,10 @@ impl<W: Write> Writer<W> {
         self.write_u30(method_body.init_scope_depth)?;
         self.write_u30(method_body.max_scope_depth)?;
 
-        self.write_u30(method_body.code.len() as u32)?;
-        self.output.write_all(&method_body.code)?;
+        let body_code = method_body.code.lock().unwrap();
+        self.write_u30(body_code.len() as u32)?;
+        self.output.write_all(&body_code)?;
+        drop(body_code);
 
         self.write_u30(method_body.exceptions.len() as u32)?;
         for exception in &method_body.exceptions {

@@ -387,8 +387,9 @@ fn strip_metadata(abc: &mut AbcFile) {
 /// We detect this case by looking for the weird 'getlex AS3', which should never happen normally.
 fn check_weird_namespace_lookup(abc: &AbcFile) -> Result<(), Box<dyn std::error::Error>> {
     for body in &abc.method_bodies {
-        let mut reader = Reader::new(&body.code);
-        while reader.pos(&body.code) != body.code.len() {
+        let body_code = body.code.lock().unwrap();
+        let mut reader = Reader::new(&body_code);
+        while reader.pos(&body_code) != body_code.len() {
             let op: Op = reader.read_op()?;
             if let Op::GetLex { index } = op {
                 let multiname = &abc.constant_pool.multinames[index.0 as usize - 1];

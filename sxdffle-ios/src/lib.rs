@@ -199,6 +199,7 @@ unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
         p
     }
 }
+#[global_allocator]
 static GLOBAL: TrackingAlloc = TrackingAlloc {
     inner: mimalloc::MiMalloc,
 };

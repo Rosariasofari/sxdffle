@@ -98,6 +98,22 @@ impl<'gc> BitmapCharacter<'gc> {
         // SXDffle：解码+上传期间的分配记到「位图解码」
         let _sxd_tag = crate::alloc_tag::Guard::new(2);
         let decoded = self.compressed.decode()?;
+        // 0.1.15：iOS 专用 —— 超大静态美术（解码后 ≥1MiB，如上古秘境地图的 256 张
+        // 598x573 瓦片 + 24 张 1623x845 大图 ≈ 488MB GPU 纹理）在上传前做 2x 盒式降采样。
+        // 实测打开该地图需要 ≈488MB，超过 iPad 9 进程上限（1.8GB）与我们的余量（≈450MB）→
+        // 0.1.13 的 zlib「out of memory」= Rust Vec 分配失败（read_to_end 的 io::Error），
+        // 0.1.14 直接 Rust OOM abort。UV 已按逻辑尺寸归一化，缩纹理不改几何/AS 尺寸。
+        // Android 线按「不降采样」目标关闭此路径；iOS 由 feature ios_art_cap 单独启用。
+        #[cfg(feature = "ios_art_cap")]
+        let decoded = {
+            let (w, h) = (decoded.width(), decoded.height());
+            let longest = w.max(h);
+            if decoded.data().len() >= 1024 * 1024 && longest > 8 {
+                crate::bitmap::bitmap_data::downsample_static_bitmap(decoded, longest / 2 + 1)
+            } else {
+                decoded
+            }
+        };
         // 0.261357：**删除最后一处降采样**（目标要求不降采样）。
         // 之前这里把静态美术降到 320 以内再上 GPU，日志显示累计「省下 2236MB」，
         // 但代价是画面糊。像素可弃 + 纹理预算 LRU 已经接管了显存压力，

@@ -42,7 +42,8 @@ echo "==> xcodebuild archive (unsigned)"
 xcodebuild -project SXDffle.xcodeproj -scheme SXDffle -configuration Release \
   -sdk iphoneos -destination "generic/platform=iOS" \
   -archivePath build/SXDffle.xcarchive archive \
-  CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM=""
+  CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM="" \
+  STRIP_INSTALLED_PRODUCT=NO DEPLOYMENT_POSTPROCESSING=NO
 
 echo "==> package unsigned IPA"
 rm -rf Payload SXDffle-unsigned.ipa

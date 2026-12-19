@@ -92,6 +92,8 @@ default_compatibility_rules = []
 egui = ["dep:egui", "dep:egui_extras", "png"]
 jpegxr = ["dep:jpegxr", "ruffle_render/jpegxr", "lzma"]
 default_font = []
+# SXDffle iOS：超大静态美术在上传前 2x 降采样（3GB 设备上单纯为内存，Android 线不启用）
+ios_art_cap = []
 serde = ["serde/derive"]
 
 [build-dependencies]

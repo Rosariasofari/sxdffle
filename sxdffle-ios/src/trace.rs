@@ -65,8 +65,32 @@ impl log::Log for IosLogger {
     }
 }
 
+/// 0.1.15：把 C/标准库 stderr 也落到文件。
+///
+/// Rust 的「memory allocation of N bytes failed」（OOM abort）和 wgpu/C 侧的报错只写 stderr，
+/// 不会经过我们的 logger —— 0.1.14 的 SIGABRT 就没有任何日志线索。这里 dup2 到
+/// Documents/sxdffle_stderr.log，下次 OOM/abort 能知道失败的是多大一次分配。
+#[cfg(unix)]
+fn redirect_stderr(log_path: &Path) {
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let err_path = log_path.with_file_name("sxdffle_stderr.log");
+    if let Ok(f) = OpenOptions::new().create(true).append(true).open(&err_path) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::dup2(f.as_raw_fd(), 2);
+        }
+        std::mem::forget(f);
+    }
+}
+
+#[cfg(not(unix))]
+fn redirect_stderr(_log_path: &Path) {}
+
 /// 安装全局 logger（必须最先调用）。
 pub fn init_logger(log_path: &Path) {
+    redirect_stderr(log_path);
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

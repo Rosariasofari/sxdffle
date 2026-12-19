@@ -373,7 +373,20 @@ impl SwfStore {
                         Some(r) => r,
                         None => {
                             tracing::warn!("SXDffle: SWF 窗口映射失败（{}），改用堆内存", e);
-                            Region::Heap(vec![0u8; len.max(1)].into_boxed_slice())
+                            // 0.1.17：堆回退也不能直接 vec![0u8; len]（分配失败会 abort 整个 App）。
+                            // 用 try_reserve 失败就返回 Err，让这一部 SWF 加载失败（游戏继续）。
+                            let mut v: Vec<u8> = Vec::new();
+                            if v.try_reserve_exact(len.max(1)).is_err() {
+                                tracing::error!(
+                                    "SXDffle: SWF 窗口分配失败（len={}）：匿名/文件映射与堆都失败，放弃该 SWF",
+                                    len
+                                );
+                                return Err(swf::error::Error::InvalidData(
+                                    "SWF window allocation failed (out of memory)".into(),
+                                ));
+                            }
+                            v.resize(len.max(1), 0);
+                            Region::Heap(v.into_boxed_slice())
                         }
                     }
                 }

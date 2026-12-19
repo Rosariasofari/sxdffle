@@ -168,6 +168,50 @@ static SLABS: SlabTable =
 
 static SLAB_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+// ---------------------------------------------------------------------------
+// SXDffle iOS 0.1.17：GC slab 按 2MiB arena 整块 mmap，不再一块一 mmap。
+//
+// 0.1.16 的 iOS 崩溃现场（SXDffle-2026-12-19-164717.ips）：
+//   VM_ALLOCATE 1.7G / 7671 regions —— 其中约 7300 个来自 32KB/块的 GC slab
+//   （slab 229MB / 32KB ≈ 7300 块，每块一次 mmap(64KB)）。
+// 随后 4MB 的 SWF 窗口 mmap（匿名/文件）都返回 ENOMEM，Rust 分配失败 abort。
+// 一块一 mmap 把 VM map 条目数堆到上万；改成 2MiB arena（64 块 32KB）后
+// 映射数降到约 1/64，内核 vm_map 开销、页表、对齐浪费一起下来。
+// 每块 32KB 的对齐/浪费不变。
+const ARENA_SLABS: usize = 64;
+const ARENA_BYTES: usize = SLAB_BYTES * ARENA_SLABS; // 2MiB
+const ARENA_MAX: usize = 256; // 512MiB 上限（当前 slab 峰值约 230MB）
+
+#[derive(Clone, Copy)]
+struct ArenaState {
+    base: *mut u8,
+    mmap_raw: *mut u8,
+    mmap_len: usize,
+    next: u32,
+    live: u32,
+    free_chunks: *mut u8,
+}
+
+impl ArenaState {
+    const fn new() -> Self {
+        Self {
+            base: core::ptr::null_mut(),
+            mmap_raw: core::ptr::null_mut(),
+            mmap_len: 0,
+            next: 0,
+            live: 0,
+            free_chunks: core::ptr::null_mut(),
+        }
+    }
+}
+
+struct ArenaTable(core::cell::UnsafeCell<[ArenaState; ARENA_MAX]>);
+// SAFETY: 所有访问都在 SLAB_LOCK 之内。
+unsafe impl Sync for ArenaTable {}
+static ARENAS: ArenaTable = ArenaTable(core::cell::UnsafeCell::new(
+    [const { ArenaState::new() }; ARENA_MAX],
+));
+
 // SXDffle：告诉宿主分配器「这次 malloc 是 GC slab 自己要的」。
 //
 // 不标的话，slab 会按当时的执行阶段被打上 `AS3执行` 的标签，
@@ -274,11 +318,40 @@ unsafe fn slab_layout_padded() -> Layout {
 #[cfg(unix)]
 #[inline]
 unsafe fn slab_alloc_pages() -> Option<(*mut u8, usize)> {
-    let total = SLAB_BYTES * 2;
+    // 0.1.17：从 arena 池里取一块 32KB（arena 2MiB = 64 块）。调用方已持 SLAB_LOCK。
+    let arenas = unsafe { &mut *ARENAS.0.get() };
+    // 1) 先在已有 arena 的空闲块链里找
+    for a in arenas.iter_mut() {
+        if !a.free_chunks.is_null() {
+            let chunk = a.free_chunks;
+            a.free_chunks = unsafe { *(chunk as *mut *mut u8) };
+            a.live += 1;
+            return Some((chunk, chunk as usize));
+        }
+    }
+    // 2) 已有 arena 还有没发完的槽位
+    for a in arenas.iter_mut() {
+        if !a.base.is_null() && a.next < ARENA_SLABS as u32 {
+            let chunk = unsafe { a.base.add(a.next as usize * SLAB_BYTES) };
+            a.next += 1;
+            a.live += 1;
+            return Some((chunk, chunk as usize));
+        }
+    }
+    // 3) 新开一个 arena（mmap 2MiB + 32KB 用于手工对齐）
+    let mut slot: Option<&mut ArenaState> = None;
+    for a in arenas.iter_mut() {
+        if a.base.is_null() {
+            slot = Some(a);
+            break;
+        }
+    }
+    let a = slot?;
+    let mmap_len = ARENA_BYTES + SLAB_BYTES;
     let p = unsafe {
         libc::mmap(
             core::ptr::null_mut(),
-            total,
+            mmap_len,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
             -1,
@@ -289,7 +362,41 @@ unsafe fn slab_alloc_pages() -> Option<(*mut u8, usize)> {
         return None;
     }
     let base = ((p as usize + SLAB_BYTES - 1) & !(SLAB_BYTES - 1)) as *mut u8;
-    Some((base, p as usize))
+    a.base = base;
+    a.mmap_raw = p as *mut u8;
+    a.mmap_len = mmap_len;
+    a.next = 1;
+    a.live = 1;
+    a.free_chunks = core::ptr::null_mut();
+    Some((base, base as usize))
+}
+
+/// 0.1.17：归还一块 32KB slab 到它的 arena；arena 全空时整块 munmap。
+/// 调用方已持 SLAB_LOCK。
+#[cfg(unix)]
+#[inline]
+unsafe fn slab_free_pages(chunk: *mut u8) {
+    let arenas = unsafe { &mut *ARENAS.0.get() };
+    for a in arenas.iter_mut() {
+        if a.base.is_null() {
+            continue;
+        }
+        let lo = a.base as usize;
+        let hi = lo + ARENA_BYTES;
+        if (chunk as usize) >= lo && (chunk as usize) < hi {
+            a.live = a.live.saturating_sub(1);
+            if a.live == 0 {
+                let raw = a.mmap_raw;
+                let len = a.mmap_len;
+                *a = ArenaState::new();
+                unsafe { libc::munmap(raw as *mut libc::c_void, len) };
+            } else {
+                unsafe { *(chunk as *mut *mut u8) = a.free_chunks };
+                a.free_chunks = chunk;
+            }
+            return;
+        }
+    }
 }
 
 /// SXDffle 0.261183：**累计 GC 对象分配次数**。
@@ -420,11 +527,12 @@ unsafe fn reclaim_slab(slab: &mut SlabClass, hdr: *mut SlabHdr) {
     let raw = unsafe { (*hdr).raw } as *mut u8;
     let path = unsafe { (*hdr)._pad };
     if path == 2 {
-        // 0.261393：mmap 路径 —— 整块 munmap，虚拟地址和物理页一起还给内核。
+        // 0.1.17：mmap 路径 —— 归还到 2MiB arena（arena 全空时整块 munmap）。
         #[cfg(unix)]
         unsafe {
-            libc::munmap(raw as *mut libc::c_void, SLAB_BYTES * 2);
+            slab_free_pages(hdr as *mut u8);
         }
+        let _ = raw;
     } else {
         // 按分配时的路径选 layout：两条路径的 size 不同，用错会直接崩。
         let layout = if path != 0 {

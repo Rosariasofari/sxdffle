@@ -15,6 +15,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     private var toolbarVisible = true
     private var hideTimer: Timer?
     private var embedView: FlashEmbedView?
+    private var lastMemoryWarning = Date.distantPast
     private var embedCloseButton: UIButton?
     private var progressObservation: NSKeyValueObservation?
     private var embedCSSRect: CGRect?
@@ -517,7 +518,13 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     }
 
     override func didReceiveMemoryWarning() {
-        embedView?.trimMemory()
+        // 0.1.12：iOS 会在几秒内连发多次内存警告，每次 trim 都跑整堆 GC + mi_collect，
+        // 日志里见过 3 秒 5 次、0.42 秒 4 次，大量是空转。2 秒内只处理第一次。
+        let now = Date()
+        if now.timeIntervalSince(lastMemoryWarning) >= 2.0 {
+            lastMemoryWarning = now
+            embedView?.trimMemory()
+        }
         super.didReceiveMemoryWarning()
     }
 }

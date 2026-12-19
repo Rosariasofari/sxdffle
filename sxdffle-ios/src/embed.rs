@@ -880,6 +880,26 @@ fn render_thread(
                     total_b / (1024 * 1024),
                     parts.join(" · ")
                 );
+                let tag_stats = crate::large_tag_stats();
+                let tag_names = crate::large_tag_names();
+                let mut tag_parts: Vec<String> = Vec::new();
+                let mut tag_total: usize = 0;
+                for (ti, (tb, tn)) in tag_stats.iter().enumerate() {
+                    tag_total += *tb;
+                    if *tb > 0 && *tn > 0 {
+                        tag_parts.push(format!(
+                            "{} {}MB/{}",
+                            tag_names.get(ti).copied().unwrap_or("?"),
+                            tb / (1024 * 1024),
+                            tn
+                        ));
+                    }
+                }
+                log::info!(
+                    "SXDffle iOS embed: 大块归属(≥256KB) {}MB · {}",
+                    tag_total / (1024 * 1024),
+                    if tag_parts.is_empty() { "无".to_string() } else { tag_parts.join(" · ") }
+                );
                 let (s_chunks, s_cache, s_off, s_frames) = ruffle_render_wgpu::draw_stats();
                 let d_frames = s_frames.saturating_sub(prev_stats.3);
                 if d_frames > 0 {
@@ -967,7 +987,6 @@ fn render_thread(
     let mut stop_at: Option<Instant> = None;
     // 0.1.2：加载期 GC 泵 / 整堆兜底 / 内存采样（对齐 Android GPU 线）
     let mut last_gc_pump = Instant::now() - Duration::from_millis(500);
-    let mut last_full_gc = Instant::now();
     let mut last_mem_log = Instant::now();
     let mut last_maint = Instant::now() - Duration::from_secs(1);
     let mut last_low_fallback = Instant::now() - Duration::from_secs(8);
@@ -1039,33 +1058,39 @@ fn render_thread(
             p.tick(FloatDuration::from_millis(dt_ms));
             next_frame = now + p.time_til_next_frame();
 
-            // 0.1.2：加载期 GC 泵 —— 把回收摊进每帧，压住启动加载的对象洪峰
+            // 0.1.12：结果驱动 GC（对齐 Android 线收敛）——
+            //   · 一轮 GC 没走完（gc_phase != 0）就继续给切片，保证它走完；
+            //   · 对象 >200 万或加载中：启动 force_full_gc_budgeted（一次只做约 1/4，
+            //     把原来单帧 0.6–1.2s 的整堆 GC 拆成多次 250ms 切片）；
+            //   · 平时只小步 pump。
             let loading = ruffle_core::sxd_watch::preload_depth() > 0;
             if now.duration_since(last_gc_pump) >= Duration::from_millis(250) {
                 last_gc_pump = now;
                 let (c, _) = p.gc_stats();
-                if loading || c > 1_500_000 {
-                    let (b, a) = p.pump_gc(200_000.0);
+                let phase = p.gc_phase();
+                if phase != 0 {
+                    if c > 800_000 {
+                        let (b, a) = p.pump_gc(150_000.0);
+                        pump_batches += 1;
+                        if pump_batches % 8 == 1 {
+                            log::info!(
+                                "SXDffle iOS embed: GC 切片 {} → {} 个对象（phase={} · RSS {}MB 可用 {}MB）",
+                                b, a, phase, rss_mb(), avail_mb()
+                            );
+                        }
+                    }
+                } else if loading || c > 2_000_000 {
+                    let t1 = Instant::now();
+                    let (b, a) = p.force_full_gc_budgeted();
                     pump_batches += 1;
                     if pump_batches % 8 == 1 {
                         log::info!(
-                            "SXDffle iOS embed: GC 泵 {} → {} 个对象（加载中={} · RSS {}MB 可用 {}MB）",
-                            b, a, loading, rss_mb(), avail_mb()
+                            "SXDffle iOS embed: 预算整堆 GC {} → {} 个对象（{}ms · RSS {}MB 可用 {}MB）",
+                            b, a, t1.elapsed().as_millis(), rss_mb(), avail_mb()
                         );
                     }
-                }
-            }
-            // 0.1.2：整堆兜底 —— 对象数 >300 万且距上次 ≥8s 跑一轮
-            {
-                let (c, _) = p.gc_stats();
-                if c > 3_000_000 && now.duration_since(last_full_gc) >= Duration::from_secs(8) {
-                    last_full_gc = now;
-                    let t1 = Instant::now();
-                    let (b, a) = p.force_full_gc();
-                    log::info!(
-                        "SXDffle iOS embed: 整堆 GC {} → {} 个对象（{}ms · RSS {}MB 可用 {}MB）",
-                        b, a, t1.elapsed().as_millis(), rss_mb(), avail_mb()
-                    );
+                } else if c > 1_500_000 {
+                    let (_b, _a) = p.pump_gc(120_000.0);
                 }
             }
             let logic_frames_now = ruffle_core::run_frame_count();

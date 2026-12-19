@@ -134,5 +134,9 @@ final class FlashEmbedView: UIView {
         started = false
     }
 
-    deinit { controller.stop() }
+    deinit {
+        memTimer?.invalidate()
+        memTimer = nil
+        controller.stop()
+    }
 }

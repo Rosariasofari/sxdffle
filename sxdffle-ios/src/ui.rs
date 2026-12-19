@@ -351,7 +351,7 @@ impl IosUiBackend {
         let Some(bytes) = Self::face_bytes(face) else {
             return false;
         };
-        let Ok(tt) = ttf_parser::Face::parse(bytes.as_slice(), face.index) else {
+        let Ok(tt) = ttf_parser::Face::parse(bytes.as_ref().as_ref(), face.index) else {
             return false;
         };
         let Some(gid) = tt.glyph_index('中').or_else(|| tt.glyph_index('A')) else {
@@ -404,11 +404,11 @@ impl IosUiBackend {
     /// Courier New 等好几个家族 —— 如果每次都 `fs::read` 一份再交给引擎，
     /// 单个会话就要装 100MB 以上；平台一切换（新会话）内存直接翻倍。
     ///
-    /// `FontFileData` 内部本来就是 `Arc<dyn AsRef<[u8]>>`，所以这里按路径缓存
+    /// `FontFileData` 内部本来就是 `Arc<dyn AsRef<[u8]> + Send + Sync>`，所以这里按路径缓存
     /// 一份 `Arc<Vec<u8>>` 共享给所有会话，整个进程只占一份。
-    fn face_bytes(face: &fontdb::FaceInfo) -> Option<Arc<Vec<u8>>> {
-        fn cache() -> &'static Mutex<HashMap<String, Arc<Vec<u8>>>> {
-            static CACHE: OnceLock<Mutex<HashMap<String, Arc<Vec<u8>>>>> = OnceLock::new();
+    fn face_bytes(face: &fontdb::FaceInfo) -> Option<Arc<dyn AsRef<[u8]> + Send + Sync>> {
+        fn cache() -> &'static Mutex<HashMap<String, Arc<dyn AsRef<[u8]> + Send + Sync>>> {
+            static CACHE: OnceLock<Mutex<HashMap<String, Arc<dyn AsRef<[u8]> + Send + Sync>>>> = OnceLock::new();
             CACHE.get_or_init(|| Mutex::new(HashMap::new()))
         }
 
@@ -429,13 +429,74 @@ impl IosUiBackend {
         if let Some(hit) = guard.get(&key) {
             return Some(hit.clone());
         }
+        // 0.1.12：文件字体用只读 mmap（干净 file-backed 页，Jetsam 的 phys_footprint 不计）；
+        // 原先 std::fs::read 把整份 PingFang.ttc（78MB）变成常驻匿名脏页。
+        if inline.is_none() {
+            if let Some(shared) = Self::mmap_font_file(&key) {
+                log::info!("SXDffle 字体字节 {}：mmap 只读映射 {} 字节", key, shared.as_ref().as_ref().len());
+                guard.insert(key, shared.clone());
+                return Some(shared);
+            }
+        }
         let bytes = match inline {
             Some(b) => b,
             None => std::fs::read(&key).ok()?,
         };
-        let shared = Arc::new(bytes);
+        let len = bytes.len();
+        let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(bytes);
+        log::info!("SXDffle 字体字节 {}：堆读取 {} 字节", key, len);
         guard.insert(key, shared.clone());
         Some(shared)
+    }
+
+    #[cfg(unix)]
+    fn mmap_font_file(path: &str) -> Option<Arc<dyn AsRef<[u8]> + Send + Sync>> {
+        use std::os::unix::io::AsRawFd;
+        let f = std::fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len() as usize;
+        if len == 0 {
+            return None;
+        }
+        unsafe {
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                f.as_raw_fd(),
+                0,
+            );
+            if p == libc::MAP_FAILED {
+                return None;
+            }
+            Some(Arc::new(MmapBytes { ptr: p as *mut u8, len }))
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn mmap_font_file(_path: &str) -> Option<Arc<dyn AsRef<[u8]> + Send + Sync>> {
+        None
+    }
+}
+
+/// 0.1.12：文件字体的只读 mmap 视图（AsRef<[u8]>，Drop 时 munmap）。
+struct MmapBytes {
+    ptr: *mut u8,
+    len: usize,
+}
+unsafe impl Send for MmapBytes {}
+unsafe impl Sync for MmapBytes {}
+impl AsRef<[u8]> for MmapBytes {
+    fn as_ref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+impl Drop for MmapBytes {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
     }
 }
 
@@ -582,12 +643,12 @@ impl UiBackend for IosUiBackend {
             return;
         };
 
-        probe_font(&face.post_script_name, bytes.as_slice(), face.index);
+        probe_font(&face.post_script_name, bytes.as_ref().as_ref(), face.index);
         log::info!(
             "SXDffle 设备字体 \"{}\" → \"{}\"（{} 字节, 粗体={}, 斜体={}）",
             query.name,
             face.post_script_name,
-            bytes.len(),
+            bytes.as_ref().as_ref().len(),
             query.is_bold,
             query.is_italic
         );
@@ -596,10 +657,7 @@ impl UiBackend for IosUiBackend {
             name: query.name.clone(),
             is_bold: query.is_bold,
             is_italic: query.is_italic,
-            data: FontFileData::new_shared({
-                let shared: Arc<dyn AsRef<[u8]>> = bytes.clone();
-                shared
-            }),
+            data: FontFileData::new_shared(bytes.clone()),
             index: face.index,
         });
     }

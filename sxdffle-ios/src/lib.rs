@@ -78,8 +78,30 @@ pub fn alloc_bucket_stats() -> [(usize, usize); ALLOC_BUCKETS] {
 // Android 线实测 ~6000 页 ≈ 380MB 收不回来。这里对 ≥256KB 且对齐 ≤16 的块
 // 直接走 mmap，free 时 munmap，物理页立即还给内核。
 const LARGE_MMAP_THRESHOLD: usize = 256 * 1024;
-const BIG_HEADER: usize = 16;
+/// 0.1.12：块头扩到 32 字节，多存一个 alloc_tag，用于「大块归属」统计
+/// （Android 线靠它指认 306MB 大块到底是谁分配的）。
+const BIG_HEADER: usize = 32;
 const LARGE_MAGIC: u64 = 0x5358_444C_4152_4745; // SXDLARGE
+
+use ruffle_core::alloc_tag::TAG_COUNT as SXD_TAG_COUNT;
+static LARGE_TAG_BYTES: [std::sync::atomic::AtomicUsize; SXD_TAG_COUNT] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; SXD_TAG_COUNT];
+static LARGE_TAG_COUNTS: [std::sync::atomic::AtomicUsize; SXD_TAG_COUNT] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; SXD_TAG_COUNT];
+
+/// 返回每个 alloc_tag 的大块（≥256KB mmap）存活 (字节, 块数)。
+pub fn large_tag_stats() -> Vec<(usize, usize)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = Vec::with_capacity(SXD_TAG_COUNT);
+    for i in 0..SXD_TAG_COUNT {
+        out.push((LARGE_TAG_BYTES[i].load(Relaxed), LARGE_TAG_COUNTS[i].load(Relaxed)));
+    }
+    out
+}
+
+pub fn large_tag_names() -> &'static [&'static str] {
+    &ruffle_core::alloc_tag::NAMES
+}
 
 #[cfg(unix)]
 #[inline]
@@ -89,7 +111,8 @@ fn large_mmap_ok(size: usize, align: usize) -> bool {
 
 #[cfg(unix)]
 #[inline]
-unsafe fn large_mmap_alloc(size: usize) -> *mut u8 {
+unsafe fn large_mmap_alloc(size: usize, tag: u8) -> *mut u8 {
+    use std::sync::atomic::Ordering::Relaxed;
     let total = (size + BIG_HEADER + 4095) & !4095;
     let p = unsafe {
         libc::mmap(
@@ -107,15 +130,29 @@ unsafe fn large_mmap_alloc(size: usize) -> *mut u8 {
     unsafe {
         *(p as *mut u64) = LARGE_MAGIC;
         *((p as *mut u64).add(1)) = total as u64;
-        (p as *mut u8).add(BIG_HEADER)
+        *((p as *mut u64).add(2)) = tag as u64;
+        *((p as *mut u64).add(3)) = size as u64;
     }
+    let ti = tag as usize;
+    if ti < SXD_TAG_COUNT {
+        LARGE_TAG_BYTES[ti].fetch_add(size, Relaxed);
+        LARGE_TAG_COUNTS[ti].fetch_add(1, Relaxed);
+    }
+    unsafe { (p as *mut u8).add(BIG_HEADER) }
 }
 
 #[cfg(unix)]
 #[inline]
 unsafe fn large_mmap_free(ptr: *mut u8) {
+    use std::sync::atomic::Ordering::Relaxed;
     let base = unsafe { ptr.sub(BIG_HEADER) };
     let total = unsafe { *((base as *const u64).add(1)) } as usize;
+    let tag = unsafe { *((base as *const u64).add(2)) } as usize;
+    let size = unsafe { *((base as *const u64).add(3)) } as usize;
+    if tag < SXD_TAG_COUNT {
+        let _ = LARGE_TAG_BYTES[tag].fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(size)));
+        let _ = LARGE_TAG_COUNTS[tag].fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
+    }
     unsafe { libc::munmap(base as *mut libc::c_void, total) };
 }
 
@@ -127,7 +164,7 @@ fn large_mmap_ok(_size: usize, _align: usize) -> bool {
 
 #[cfg(not(unix))]
 #[inline]
-unsafe fn large_mmap_alloc(_size: usize) -> *mut u8 {
+unsafe fn large_mmap_alloc(_size: usize, _tag: u8) -> *mut u8 {
     core::ptr::null_mut()
 }
 
@@ -142,7 +179,7 @@ struct TrackingAlloc {
 unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         if large_mmap_ok(layout.size(), layout.align()) {
-            let p = unsafe { large_mmap_alloc(layout.size()) };
+            let p = unsafe { large_mmap_alloc(layout.size(), ruffle_core::alloc_tag::current()) };
             if !p.is_null() {
                 note_alloc(layout.size());
             }
@@ -156,7 +193,7 @@ unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
     }
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         if large_mmap_ok(layout.size(), layout.align()) {
-            let p = unsafe { large_mmap_alloc(layout.size()) };
+            let p = unsafe { large_mmap_alloc(layout.size(), ruffle_core::alloc_tag::current()) };
             if !p.is_null() {
                 note_alloc(layout.size());
             }

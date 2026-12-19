@@ -987,6 +987,7 @@ fn render_thread(
     let mut stop_at: Option<Instant> = None;
     // 0.1.2：加载期 GC 泵 / 整堆兜底 / 内存采样（对齐 Android GPU 线）
     let mut last_gc_pump = Instant::now() - Duration::from_millis(500);
+    let mut last_full_gc = Instant::now();
     let mut last_mem_log = Instant::now();
     let mut last_maint = Instant::now() - Duration::from_secs(1);
     let mut last_low_fallback = Instant::now() - Duration::from_secs(8);
@@ -1058,39 +1059,40 @@ fn render_thread(
             p.tick(FloatDuration::from_millis(dt_ms));
             next_frame = now + p.time_til_next_frame();
 
-            // 0.1.12：结果驱动 GC（对齐 Android 线收敛）——
-            //   · 一轮 GC 没走完（gc_phase != 0）就继续给切片，保证它走完；
-            //   · 对象 >200 万或加载中：启动 force_full_gc_budgeted（一次只做约 1/4，
-            //     把原来单帧 0.6–1.2s 的整堆 GC 拆成多次 250ms 切片）；
-            //   · 平时只小步 pump。
+            // 0.1.13：**回退 0.1.12 的错误 GC 改造**（0.1.12 卡死根因）——
+            //   · pump_gc 在这套引擎里本来就常常「零进展」（Android 日志同款），
+            //     0.1.12 用 gc_phase 驱动切片后，一轮 GC 迟迟走不完；
+            //   · 同时把 >300 万对象的整堆兜底删了 → 对象从 160 万暴涨到 510 万，
+            //     footprint 冲到 1.35GB、触发系统内存告警，Metal 的 CAMetalLayer
+            //     nextDrawable 开始返回 nil → 「Couldn't acquire surface texture: Timeout」
+            //     1738 次、画面冻结（用户看到卡加载页）。
+            //   · 恢复 0.1.11 已验证有效的策略：250ms 泵 + >300 万/8s 整堆兜底。
             let loading = ruffle_core::sxd_watch::preload_depth() > 0;
             if now.duration_since(last_gc_pump) >= Duration::from_millis(250) {
                 last_gc_pump = now;
                 let (c, _) = p.gc_stats();
-                let phase = p.gc_phase();
-                if phase != 0 {
-                    if c > 800_000 {
-                        let (b, a) = p.pump_gc(150_000.0);
-                        pump_batches += 1;
-                        if pump_batches % 8 == 1 {
-                            log::info!(
-                                "SXDffle iOS embed: GC 切片 {} → {} 个对象（phase={} · RSS {}MB 可用 {}MB）",
-                                b, a, phase, rss_mb(), avail_mb()
-                            );
-                        }
-                    }
-                } else if loading || c > 2_000_000 {
-                    let t1 = Instant::now();
-                    let (b, a) = p.force_full_gc_budgeted();
+                if loading || c > 1_500_000 {
+                    let (b, a) = p.pump_gc(200_000.0);
                     pump_batches += 1;
                     if pump_batches % 8 == 1 {
                         log::info!(
-                            "SXDffle iOS embed: 预算整堆 GC {} → {} 个对象（{}ms · RSS {}MB 可用 {}MB）",
-                            b, a, t1.elapsed().as_millis(), rss_mb(), avail_mb()
+                            "SXDffle iOS embed: GC 泵 {} → {} 个对象（加载中={} · RSS {}MB 可用 {}MB）",
+                            b, a, loading, rss_mb(), avail_mb()
                         );
                     }
-                } else if c > 1_500_000 {
-                    let (_b, _a) = p.pump_gc(120_000.0);
+                }
+            }
+            // 0.1.11 已验证：对象数 >300 万且距上次 ≥8s 跑一轮整堆 GC
+            {
+                let (c, _) = p.gc_stats();
+                if c > 3_000_000 && now.duration_since(last_full_gc) >= Duration::from_secs(8) {
+                    last_full_gc = now;
+                    let t1 = Instant::now();
+                    let (b, a) = p.force_full_gc();
+                    log::info!(
+                        "SXDffle iOS embed: 整堆 GC {} → {} 个对象（{}ms · RSS {}MB 可用 {}MB）",
+                        b, a, t1.elapsed().as_millis(), rss_mb(), avail_mb()
+                    );
                 }
             }
             let logic_frames_now = ruffle_core::run_frame_count();

@@ -833,6 +833,8 @@ fn render_thread(
         .spawn(move || {
             let mut n: u64 = 0;
             let mut prev_stats = (0u64, 0u64, 0u64, 0u64);
+            let mut prev_gc_time: u64 = 0;
+            let mut prev_gc_runs: u64 = 0;
             while !mon_stop_thread.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(500));
                 if mon_stop_thread.load(Ordering::Relaxed) {
@@ -993,6 +995,20 @@ fn render_thread(
                     );
                 }
                 prev_stats = (s_chunks, s_cache, s_off, s_frames);
+                // 0.1.25：每 5 秒的 GC 时间占比（gc-arena 的 GC_TIME_US 全局累计）
+                {
+                    let gct = ruffle_core::gc_time_us_total();
+                    let gcr = ruffle_core::gc_runs_total();
+                    log::info!(
+                        "SXDffle iOS embed: GC时间(本5秒) {}ms/{}次 · 累计 {}ms/{}次",
+                        gct.saturating_sub(prev_gc_time) / 1000,
+                        gcr.saturating_sub(prev_gc_runs),
+                        gct / 1000,
+                        gcr
+                    );
+                    prev_gc_time = gct;
+                    prev_gc_runs = gcr;
+                }
             }
         })
         .ok();
@@ -1280,20 +1296,9 @@ fn render_thread(
                 xn += nnd;
                 let _ = ruffle_common::swf_store::evict_orphan_stores();
                 let _ = ruffle_common::swf_store::repurge_raw();
-                // 0.1.22：低可用兜底的整堆 GC 不再被 20s 的「已做过 GC」闸门挡住 ——
-                // 0.1.21 19:00:05.527 兜底跑了（avail 64MB）却因为 8s 前刚整堆过而没再 GC。
-                // 用 last_full_gc 做 2s 冷却（避免与上面的对象数触发叠加打架）。
-                if now.duration_since(last_full_gc) >= Duration::from_secs(2) {
-                    last_full_gc = now;
-                    let (fb, fa) = p.force_full_gc();
-                    if now.duration_since(last_low_warn) >= Duration::from_secs(20) {
-                        last_low_warn = now;
-                        log::info!(
-                            "SXDffle iOS embed: 低可用整堆 GC {} → {} 个对象（avail {}MB）",
-                            fb, fa, avail
-                        );
-                    }
-                }
+                // 0.1.25：删掉低可用兜底里的 force_full_gc —— 0.1.24 实测 avail<250 是常态，这条
+                // 每 8s 跑一次；而 低可用整堆 GC 1559502→1548482 只回收 1 万对象（<1%），白扫 1.5M。
+                // 默认 pacing 下增量 GC 一直在收，不需要这里再整堆。
             }
             let (objs, _) = p.gc_stats();
             if en + pn + tn + wn + xn + cold_n > 0 || did_fallback {

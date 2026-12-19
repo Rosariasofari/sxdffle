@@ -167,3 +167,11 @@ pub fn abc_code_freed_bytes() -> usize {
 pub fn gc_type_stats_top(n: usize) -> Vec<(String, u64, u64)> {
     gc_arena::type_stats::snapshot_top(n)
 }
+
+/// 0.1.25：gc-arena 累计 GC 耗时（微秒）/次数（全局原子量），供监控算「每 5 秒 GC 占了多少时间」。
+pub fn gc_time_us_total() -> u64 {
+    gc_arena::GC_TIME_US.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn gc_runs_total() -> u64 {
+    gc_arena::GC_RUNS.load(std::sync::atomic::Ordering::Relaxed)
+}

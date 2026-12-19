@@ -17,6 +17,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     private var embedView: FlashEmbedView?
     private var lastMemoryWarning = Date.distantPast
     private var embedCloseButton: UIButton?
+    private var embedMapButton: UIButton?   // 0.1.27 映射菜单
     private var progressObservation: NSKeyValueObservation?
     private var embedCSSRect: CGRect?
     private var cssViewportWidth: CGFloat = 980
@@ -455,8 +456,20 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         close.addTarget(self, action: #selector(closeEmbed), for: .touchUpInside)
         view.addSubview(close)
 
+        // 0.1.27：画面映射菜单（放大/缩小/旋转/复位/画面锁定/渲染分辨率）
+        let map = UIButton(type: .system)
+        map.setTitle("映射 ⚙", for: .normal)
+        map.setTitleColor(.white, for: .normal)
+        map.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        map.backgroundColor = UIColor(white: 0.0, alpha: 0.55)
+        map.layer.cornerRadius = 8
+        map.contentEdgeInsets = UIEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
+        map.addTarget(self, action: #selector(showMappingMenu), for: .touchUpInside)
+        view.addSubview(map)
+
         embedView = embed
         embedCloseButton = close
+        embedMapButton = map
         if embedFullscreen {
             close.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
@@ -465,6 +478,16 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
             ])
         } else {
             close.translatesAutoresizingMaskIntoConstraints = true
+        }
+        if embedFullscreen {
+            map.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                map.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+                map.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            ])
+        } else {
+            map.sizeToFit()
+            map.frame = CGRect(x: view.bounds.width - map.bounds.width - 8, y: 8, width: map.bounds.width, height: map.bounds.height)
         }
 
         // 隐藏浏览器顶栏（内嵌期间）
@@ -492,9 +515,63 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         }
     }
 
+    // MARK: - 0.1.27 画面映射（移植 Android EmbedFlashView / BrowserActivity 的映射层）
+
+    @objc private func showMappingMenu() {
+        guard let e = embedView else { return }
+        let sheet = UIAlertController(title: nil, message: "画面映射：" + e.describeTransform(), preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "放大 ×1.25", style: .default) { _ in e.zoomIn() })
+        sheet.addAction(UIAlertAction(title: "缩小 ÷1.25", style: .default) { _ in e.zoomOut() })
+        sheet.addAction(UIAlertAction(title: "旋转 90°", style: .default) { _ in e.rotate90() })
+        sheet.addAction(UIAlertAction(title: "复位缩放/平移", style: .default) { _ in e.resetTransform() })
+        sheet.addAction(UIAlertAction(title: e.locked ? "解锁画面（可拖动/缩放）" : "锁定画面（操作直达游戏）", style: .default) { _ in
+            e.toggleLock()
+            NSLog("SXDffle: 画面锁定 = %d", e.locked ? 1 : 0)
+        })
+        sheet.addAction(UIAlertAction(title: "渲染分辨率…（当前 \(self.stageSizeLabel())）", style: .default) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { self?.showStageSizeMenu() }
+        })
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+        if let pop = sheet.popoverPresentationController {
+            let src: UIView = embedMapButton ?? self.view
+            pop.sourceView = src
+            let r = src.bounds
+            pop.sourceRect = CGRect(x: r.midX, y: r.midY, width: 1, height: 1)
+        }
+        present(sheet, animated: true)
+    }
+
+    private func stageSizeLabel() -> String {
+        let w = UserDefaults.standard.integer(forKey: "stage_w")
+        let h = UserDefaults.standard.integer(forKey: "stage_h")
+        return (w > 0 && h > 0) ? "\(w) × \(h)" : "自动（SWF 原生）"
+    }
+
+    private func showStageSizeMenu() {
+        let options: [(String, Int, Int)] = [
+            ("自动（SWF 原生）", 0, 0), ("1360 × 768", 1360, 768), ("1600 × 900", 1600, 900),
+            ("1920 × 1080", 1920, 1080), ("2560 × 1440", 2560, 1440),
+        ]
+        let a = UIAlertController(title: "渲染分辨率", message: "当前：" + stageSizeLabel() + "。修改后需重新进入内嵌生效。", preferredStyle: .alert)
+        for o in options {
+            a.addAction(UIAlertAction(title: o.0, style: .default) { [weak self] _ in self?.applyStageSize(o.1, o.2) })
+        }
+        a.addAction(UIAlertAction(title: "取消", style: .cancel))
+        present(a, animated: true)
+    }
+
+    private func applyStageSize(_ w: Int, _ h: Int) {
+        UserDefaults.standard.set(w, forKey: "stage_w")
+        UserDefaults.standard.set(h, forKey: "stage_h")
+        NSLog("SXDffle: 渲染分辨率 → %d×%d", w, h)
+        if embedView != nil { closeEmbed() }
+    }
+
     @objc private func closeEmbed() {
         embedView?.shutdown()
         embedCloseButton?.removeFromSuperview()
+        embedMapButton?.removeFromSuperview()
+        embedMapButton = nil
         embedView?.removeFromSuperview()
         embedCloseButton = nil
         embedView = nil

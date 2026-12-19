@@ -13,7 +13,7 @@ final class FlashEmbedController {
 
     var isRunning: Bool { handle != nil }
 
-    func start(params: FlashEmbedParams, cookie: String, layer: CAMetalLayer, width: UInt32, height: UInt32, vpScale: CGFloat) {
+    func start(params: FlashEmbedParams, cookie: String, layer: CAMetalLayer, width: UInt32, height: UInt32, vpScale: CGFloat, stageW: UInt32 = 0, stageH: UInt32 = 0) {
         guard handle == nil else { return }
         let fm = FileManager.default
         guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
@@ -30,8 +30,8 @@ final class FlashEmbedController {
             "trace_output": tracePath,
             "log_path": logPath,
             "viewport_scale": Double(vpScale),
-            "stage_w": 0,
-            "stage_h": 0,
+            "stage_w": Int(stageW),
+            "stage_h": Int(stageH),
             "audio": (UserDefaults.standard.object(forKey: "audio_enabled") as? Bool ?? true),
             "external": true,
         ]

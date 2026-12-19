@@ -13,8 +13,195 @@ use std::ffi::{c_char, c_void, CStr, CString};
 
 use embed::{EmbedConfig, EmbedSession};
 
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+// ---- 0.1.9：按大小档位的分配器记账（从 Android 线移植的简化版）----
+//
+// 目的：回答“RSS 900MB，而我们只数出 400MB”的缺口是分配器未归还页，
+// 还是确实有一批没分类的活对象。每次 alloc/dealloc 按 size class 累加，
+// current = alloc - free 就是此刻真实存活的字节数。
+const ALLOC_BUCKETS: usize = 10;
+
+static BUCKET_BYTES: [std::sync::atomic::AtomicUsize; ALLOC_BUCKETS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; ALLOC_BUCKETS];
+static BUCKET_COUNTS: [std::sync::atomic::AtomicUsize; ALLOC_BUCKETS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; ALLOC_BUCKETS];
+
+pub const ALLOC_BUCKET_LABELS: [&str; ALLOC_BUCKETS] = [
+    "≤64B", "65-256B", "257-1K", "1K-4K", "4K-16K", "16K-64K", "64K-256K", "256K-1M", "1M-8M", ">8M",
+];
+
+#[inline]
+fn alloc_bucket(size: usize) -> usize {
+    match size {
+        0..=64 => 0,
+        65..=256 => 1,
+        257..=1024 => 2,
+        1025..=4096 => 3,
+        4097..=16384 => 4,
+        16385..=65536 => 5,
+        65537..=262144 => 6,
+        262145..=1048576 => 7,
+        1048577..=8388608 => 8,
+        _ => 9,
+    }
+}
+
+#[inline]
+fn note_alloc(size: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let b = alloc_bucket(size);
+    BUCKET_BYTES[b].fetch_add(size, Relaxed);
+    BUCKET_COUNTS[b].fetch_add(1, Relaxed);
+}
+
+#[inline]
+fn note_free(size: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let b = alloc_bucket(size);
+    let _ = BUCKET_BYTES[b].fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(size)));
+    let _ = BUCKET_COUNTS[b].fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
+}
+
+/// 返回每个档位的 (存活字节, 存活块数)。
+pub fn alloc_bucket_stats() -> [(usize, usize); ALLOC_BUCKETS] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = [(0usize, 0usize); ALLOC_BUCKETS];
+    for i in 0..ALLOC_BUCKETS {
+        out[i] = (BUCKET_BYTES[i].load(Relaxed), BUCKET_COUNTS[i].load(Relaxed));
+    }
+    out
+}
+
+// ---- 0.1.9：大块直接 mmap/munmap（Android 0.261412 同款）----
+//
+// 为什么：网络/加载线程分配的大 buffer（SWF 原始字节、字体 TTC 等）在渲染线程释放，
+// 属于「跨线程 free」。mimalloc 会把这类页标记为 abandoned，无法再复用/归还，
+// Android 线实测 ~6000 页 ≈ 380MB 收不回来。这里对 ≥256KB 且对齐 ≤16 的块
+// 直接走 mmap，free 时 munmap，物理页立即还给内核。
+const LARGE_MMAP_THRESHOLD: usize = 256 * 1024;
+const BIG_HEADER: usize = 16;
+const LARGE_MAGIC: u64 = 0x5358_444C_4152_4745; // SXDLARGE
+
+#[cfg(unix)]
+#[inline]
+fn large_mmap_ok(size: usize, align: usize) -> bool {
+    size >= LARGE_MMAP_THRESHOLD && align <= 16
+}
+
+#[cfg(unix)]
+#[inline]
+unsafe fn large_mmap_alloc(size: usize) -> *mut u8 {
+    let total = (size + BIG_HEADER + 4095) & !4095;
+    let p = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            total,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        return core::ptr::null_mut();
+    }
+    unsafe {
+        *(p as *mut u64) = LARGE_MAGIC;
+        *((p as *mut u64).add(1)) = total as u64;
+        (p as *mut u8).add(BIG_HEADER)
+    }
+}
+
+#[cfg(unix)]
+#[inline]
+unsafe fn large_mmap_free(ptr: *mut u8) {
+    let base = unsafe { ptr.sub(BIG_HEADER) };
+    let total = unsafe { *((base as *const u64).add(1)) } as usize;
+    unsafe { libc::munmap(base as *mut libc::c_void, total) };
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn large_mmap_ok(_size: usize, _align: usize) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+#[inline]
+unsafe fn large_mmap_alloc(_size: usize) -> *mut u8 {
+    core::ptr::null_mut()
+}
+
+#[cfg(not(unix))]
+#[inline]
+unsafe fn large_mmap_free(_ptr: *mut u8) {}
+
+struct TrackingAlloc {
+    inner: mimalloc::MiMalloc,
+}
+
+unsafe impl std::alloc::GlobalAlloc for TrackingAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if large_mmap_ok(layout.size(), layout.align()) {
+            let p = unsafe { large_mmap_alloc(layout.size()) };
+            if !p.is_null() {
+                note_alloc(layout.size());
+            }
+            return p;
+        }
+        let p = unsafe { self.inner.alloc(layout) };
+        if !p.is_null() {
+            note_alloc(layout.size());
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if large_mmap_ok(layout.size(), layout.align()) {
+            let p = unsafe { large_mmap_alloc(layout.size()) };
+            if !p.is_null() {
+                note_alloc(layout.size());
+            }
+            return p;
+        }
+        let p = unsafe { self.inner.alloc_zeroed(layout) };
+        if !p.is_null() {
+            note_alloc(layout.size());
+        }
+        p
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        note_free(layout.size());
+        if large_mmap_ok(layout.size(), layout.align()) {
+            unsafe { large_mmap_free(ptr) };
+            return;
+        }
+        unsafe { self.inner.dealloc(ptr, layout) };
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        let old_large = large_mmap_ok(layout.size(), layout.align());
+        let new_large = large_mmap_ok(new_size, layout.align());
+        if old_large || new_large {
+            let new_layout = unsafe {
+                std::alloc::Layout::from_size_align_unchecked(new_size, layout.align())
+            };
+            let np = unsafe { self.alloc(new_layout) };
+            if !np.is_null() {
+                let copy_len = layout.size().min(new_size);
+                unsafe { std::ptr::copy_nonoverlapping(ptr, np, copy_len) };
+                unsafe { self.dealloc(ptr, layout) };
+            }
+            return np;
+        }
+        let p = unsafe { self.inner.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            note_free(layout.size());
+            note_alloc(new_size);
+        }
+        p
+    }
+}
+static GLOBAL: TrackingAlloc = TrackingAlloc {
+    inner: mimalloc::MiMalloc,
+};
 
 #[inline]
 unsafe fn session<'a>(handle: *mut c_void) -> Option<&'a EmbedSession> {

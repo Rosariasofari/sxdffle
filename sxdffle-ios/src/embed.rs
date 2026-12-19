@@ -599,6 +599,20 @@ fn net_runtime() -> &'static tokio::runtime::Runtime {
             .build()
             .expect("创建 tokio runtime 失败"),
     );
+    // 0.1.11：网络 worker 线程也会分配大 buffer（HTTP/SWF 原始字节、字体流）；
+    // 每个 worker 线程自己周期 mi_collect(true)（Android 线同款思路）。
+    for _ in 0..2 {
+        rt.spawn(async {
+            let mut interval = tokio::time::interval(Duration::from_secs(20));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                unsafe {
+                    libmimalloc_sys::mi_collect(true);
+                }
+            }
+        });
+    }
     let ptr = Box::into_raw(rt);
     match NET_RT.compare_exchange(std::ptr::null_mut(), ptr, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => unsafe { &*ptr },
@@ -759,7 +773,10 @@ fn render_thread(
             config.trace_output.as_deref().map(std::path::Path::new),
         ))
         .with_video(ruffle_video_software::backend::SoftwareVideoBackend::new())
-        .with_max_execution_duration(Duration::from_secs(15));
+        .with_max_execution_duration(Duration::from_secs(15))
+        // 0.1.11：默认 High 会让主画面用 4x MSAA（约 80MB 渲染目标 + 4x 填充率）。
+        // iOS 3GB 机型上先降到 Low（sample_count=1），配合帧延迟 1 与更小的提交批次。
+        .with_quality(ruffle_render::quality::StageQuality::Low);
 
     if config.audio {
         match CpalAudioBackend::new(None) {
@@ -797,6 +814,7 @@ fn render_thread(
         .name("sxdffle-mon".into())
         .spawn(move || {
             let mut n: u64 = 0;
+            let mut prev_stats = (0u64, 0u64, 0u64, 0u64);
             while !mon_stop_thread.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(500));
                 if mon_stop_thread.load(Ordering::Relaxed) {
@@ -862,6 +880,22 @@ fn render_thread(
                     total_b / (1024 * 1024),
                     parts.join(" · ")
                 );
+                let (s_chunks, s_cache, s_off, s_frames) = ruffle_render_wgpu::draw_stats();
+                let d_frames = s_frames.saturating_sub(prev_stats.3);
+                if d_frames > 0 {
+                    let d_chunks = s_chunks.saturating_sub(prev_stats.0);
+                    let d_cache = s_cache.saturating_sub(prev_stats.1);
+                    let d_off = s_off.saturating_sub(prev_stats.2);
+                    log::info!(
+                        "SXDffle iOS embed: 渲染统计 帧 +{} → chunks/帧 {:.1} · cache条目/帧 {:.1} · offscreen/帧 {:.1}（累计帧 {}）",
+                        d_frames,
+                        d_chunks as f64 / d_frames as f64,
+                        d_cache as f64 / d_frames as f64,
+                        d_off as f64 / d_frames as f64,
+                        s_frames
+                    );
+                }
+                prev_stats = (s_chunks, s_cache, s_off, s_frames);
             }
         })
         .ok();
@@ -938,6 +972,7 @@ fn render_thread(
     let mut last_maint = Instant::now() - Duration::from_secs(1);
     let mut last_low_fallback = Instant::now() - Duration::from_secs(8);
     let mut last_low_warn = Instant::now() - Duration::from_secs(30);
+    let mut last_mi_collect = Instant::now() - Duration::from_secs(15);
     let mut pump_batches: u64 = 0;
 
     loop {
@@ -1103,6 +1138,20 @@ fn render_thread(
                     en, eb / (1024 * 1024), pn, pb / (1024 * 1024), tn, tleft,
                     wn, wb / (1024 * 1024), xn, xl, objs, rss_mb(), avail
                 );
+            }
+        }
+
+        // 0.1.11：渲染线程自己的 mimalloc 堆 —— mi_collect 只回收调用线程的堆，
+        // 必须在渲染线程里调（独立监视线程/主线程调用都到不了这里的页）。
+        if now.duration_since(last_mi_collect) >= Duration::from_secs(15) && stop_at.is_none() {
+            last_mi_collect = now;
+            let before = rss_mb();
+            unsafe {
+                libmimalloc_sys::mi_collect(true);
+            }
+            let after = rss_mb();
+            if before != after {
+                log::info!("SXDffle iOS embed: 渲染线程 mi_collect(true) RSS {} → {}MB", before, after);
             }
         }
 

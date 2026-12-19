@@ -727,3 +727,38 @@ pub fn handle_used(handle: &BitmapHandle) -> bool {
         None => true,
     }
 }
+// ---------------------------------------------------------------------------
+// SXDffle iOS：每帧绘制统计（判断 Metal 命令缓冲堆积）
+// ---------------------------------------------------------------------------
+use std::sync::atomic::Ordering as SxdOrdering;
+
+static SXD_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static SXD_CACHE_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static SXD_OFFSCREENS: AtomicU64 = AtomicU64::new(0);
+static SXD_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+pub fn note_chunks(n: u64) {
+    SXD_CHUNKS.fetch_add(n, SxdOrdering::Relaxed);
+}
+
+pub fn note_cache_entry() {
+    SXD_CACHE_ENTRIES.fetch_add(1, SxdOrdering::Relaxed);
+}
+
+pub fn note_offscreen() {
+    SXD_OFFSCREENS.fetch_add(1, SxdOrdering::Relaxed);
+}
+
+pub fn note_frame() {
+    SXD_FRAMES.fetch_add(1, SxdOrdering::Relaxed);
+}
+
+/// 返回累计 (chunks, cache entries, offscreen 调用, frames)。
+pub fn draw_stats() -> (u64, u64, u64, u64) {
+    (
+        SXD_CHUNKS.load(SxdOrdering::Relaxed),
+        SXD_CACHE_ENTRIES.load(SxdOrdering::Relaxed),
+        SXD_OFFSCREENS.load(SxdOrdering::Relaxed),
+        SXD_FRAMES.load(SxdOrdering::Relaxed),
+    )
+}

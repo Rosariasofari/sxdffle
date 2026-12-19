@@ -40,6 +40,8 @@ workspace = true
 features = ["HtmlCanvasElement"]
 
 [features]
+# SXDffle iOS：低内存/低 GPU 压力模式（帧延迟 1、更小提交批次）
+ios_low_mem = []
 render_debug_labels = []
 webgl = ["wgpu/webgl"]
 profile-with-tracy = ["profiling", "profiling/profile-with-tracy", "wgpu-profiler/tracy"]

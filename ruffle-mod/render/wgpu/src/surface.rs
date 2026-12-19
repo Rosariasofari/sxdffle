@@ -143,6 +143,7 @@ impl Surface {
             texture_pool,
         );
 
+        crate::note_chunks(chunks.len() as u64);
         for chunk in chunks {
             match chunk {
                 Chunk::Draw {

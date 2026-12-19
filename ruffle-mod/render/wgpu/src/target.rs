@@ -122,7 +122,8 @@ impl SwapChainTarget {
             width,
             height,
             present_mode,
-            desired_maximum_frame_latency: 2,
+            // SXDffle iOS（0.1.11）：1 帧延迟，减少在途 drawable 与命令缓冲（3→2 张）。
+            desired_maximum_frame_latency: if cfg!(feature = "ios_low_mem") { 1 } else { 2 },
             alpha_mode: capabilities.alpha_modes[0],
             view_formats: if linear_format == format {
                 vec![format]

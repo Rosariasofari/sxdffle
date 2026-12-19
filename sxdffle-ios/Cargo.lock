@@ -3328,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "sxdffle-ios"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "async-task",
  "fontdb",
@@ -3339,6 +3339,7 @@ dependencies = [
  "ruffle_common",
  "ruffle_core",
  "ruffle_frontend_utils",
+ "ruffle_render",
  "ruffle_render_wgpu",
  "ruffle_video_software",
  "rustls",

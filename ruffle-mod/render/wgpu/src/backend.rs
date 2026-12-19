@@ -644,6 +644,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         let t_record = std::time::Instant::now();
 
         for entry in cache_entries {
+            crate::note_cache_entry();
             let texture = as_texture(&entry.handle);
             let surface = Surface::new(
                 &self.descriptors,
@@ -751,6 +752,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         self.active_frame.staging_belt.finish();
 
         crate::note_render_phase(1, t_record.elapsed().as_micros() as u64);
+        crate::note_frame();
         self.active_frame
             .submit_for_target(&self.descriptors, &self.target, frame_output);
         // 0.261383：**不再每帧重建离屏纹理池**。
@@ -911,6 +913,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         quality: StageQuality,
         bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>> {
+        crate::note_offscreen();
         let texture = as_texture(&handle);
 
         let extent = wgpu::Extent3d {
@@ -1444,7 +1447,10 @@ pub struct ActiveFrame {
 }
 
 impl ActiveFrame {
-    const MAX_DRAWS_PER_FLUSH: u32 = 100;
+    // SXDffle iOS（0.1.11）：wgpu 30 的 Metal 后端每个 render pass 都新建一个 MTLCommandBuffer
+    // （每个 ~2.3MiB 驱动内存）；100 个 cache entry 攒一次提交时，一帧可堆积上百个命令缓冲。
+    // iOS 低内存模式下把批次降到 16，限制「未提交命令缓冲」总量。
+    const MAX_DRAWS_PER_FLUSH: u32 = if cfg!(feature = "ios_low_mem") { 16 } else { 100 };
 
     pub fn new(descriptors: &Descriptors) -> Self {
         Self {

@@ -51,7 +51,7 @@
     SXD.inFrame = IN_FRAME;
 
     /** 上报参数：子框架里左上角坐标无意义（置 0），但宽高要用框架自身的 CSS 尺寸 */
-    function openEmbedded(url, box) {
+    function openEmbedded(url, box, auto) {
         var fv = '';
         try { fv = collectFlashVars(); } catch (e) { }
 
@@ -76,13 +76,13 @@
                     url, location.href,
                     0, 0,
                     Math.round(window.innerWidth || 0), Math.round(window.innerHeight || 0),
-                    fv || '', 1);
+                    fv || '', 1, auto ? 1 : 0);
             } else {
                 window.SxdffleBridge.openEmbed(
                     url, location.href,
                     Math.round(box.left), Math.round(box.top),
                     Math.round(box.width), Math.round(box.height),
-                    fv || '', 0);
+                    fv || '', 0, auto ? 1 : 0);
             }
         } catch (e) { /* ignore */ }
     }
@@ -336,7 +336,7 @@
                 el.__sxdffleAutoOpened = true;
                 SXD.activeEl = el;
                 setTimeout(function () { try { SXD.pushRect(); } catch (e) { } }, 400);
-                setTimeout(function () { openEmbedded(url, box); }, 1200);
+                setTimeout(function () { openEmbedded(url, box, true); }, 1200);
             }
         }
 

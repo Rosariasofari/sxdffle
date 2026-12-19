@@ -21,6 +21,10 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     private var embedCSSRect: CGRect?
     private var cssViewportWidth: CGFloat = 980
     private var embedFullscreen = true
+    // 0.1.16：进内嵌时把网页卸掉（about:blank）释放 WebKit 内存；关闭时再载回。
+    private var savedPageURL: URL?
+    private var webPageBlanked = false
+    private var suppressAutoOpenUntil = Date.distantPast
 
     // 设置（UserDefaults，默认值与 Android 端一致）
     private var autoHideToolbar: Bool {
@@ -267,7 +271,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     window.SxdffleBridge = {
         report: function (u, p, n) { send("report", { url: String(u || ""), page: String(p || ""), count: Number(n) || 0 }); },
         open: function (u, p, x, y, fv) { send("open", { url: String(u || ""), page: String(p || ""), x: Number(x) || 0, y: Number(y) || 0, flashVars: String(fv || "") }); },
-        openEmbed: function (u, p, x, y, w, h, fv, inFrame) { send("openEmbed", { url: String(u || ""), page: String(p || ""), x: Number(x) || 0, y: Number(y) || 0, w: Number(w) || 0, h: Number(h) || 0, flashVars: String(fv || ""), inFrame: Number(inFrame) || 0 }); },
+        openEmbed: function (u, p, x, y, w, h, fv, inFrame, auto) { send("openEmbed", { url: String(u || ""), page: String(p || ""), x: Number(x) || 0, y: Number(y) || 0, w: Number(w) || 0, h: Number(h) || 0, flashVars: String(fv || ""), inFrame: Number(inFrame) || 0, auto: auto ? 1 : 0 }); },
         embedRect: function (x, y, w, h) { send("embedRect", { x: Number(x) || 0, y: Number(y) || 0, w: Number(w) || 0, h: Number(h) || 0 }); },
         externalCall: function (name, args) { return ""; },
         promoteEntry: function (u, reason) { send("promoteEntry", { url: String(u || ""), reason: String(reason || "") }); },
@@ -378,6 +382,8 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
                 applyEmbedFrame()
             }
         case "openEmbed", "open":
+            let autoOpen = ((dict["auto"] as? NSNumber)?.intValue ?? 0) != 0
+            if autoOpen && Date() < suppressAutoOpenUntil { return }
             let swf = dict["url"] as? String ?? ""
             let page = dict["page"] as? String ?? (webView.url?.absoluteString ?? "")
             let fv = dict["flashVars"] as? String ?? ""
@@ -423,6 +429,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         }
 
         cancelHide()
+        saveAndBlankWebPage()
         let embed = FlashEmbedView(frame: .zero)
         embed.configure(params: FlashEmbedParams(swfUrl: swfUrl, referer: referer, flashVars: flashVars), cookie: cookie)
         view.addSubview(embed)
@@ -498,6 +505,37 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         toolbarVisible = true
         view.layoutIfNeeded()
         scheduleHide()
+        restoreWebPage()
+    }
+
+    // MARK: - 网页卸载（0.1.16）
+
+    /// 进入内嵌前把 WKWebView 的页面换成 about:blank。
+    /// 崩溃报告里本进程有 192MB 的 WebKit Malloc；WebContent 进程也常驻上百 MB。
+    /// 页面 JS→SWF 的桥本来就只返回空串（SxdffleBridge.externalCall 是桩），
+    /// 不会切断任何正在工作的通道；SWF→JS 的 ExternalInterface 在 Rust 引擎内部处理。
+    private func saveAndBlankWebPage() {
+        guard !webPageBlanked else { return }
+        if let u = webView.url, !u.absoluteString.hasPrefix("about:blank") {
+            savedPageURL = u
+            webPageBlanked = true
+            webView.stopLoading()
+            webView.load(URLRequest(url: URL(string: "about:blank")!))
+            NSLog("SXDffle: 进入内嵌 → 网页卸载(about:blank)，保存 %@", u.absoluteString)
+        }
+    }
+
+    /// 关闭内嵌后载回原页面；短时间内忽略页面脚本的自动 openEmbed（避免立刻又进内嵌），
+    /// 用户点遮罩手动打开仍然有效。
+    private func restoreWebPage() {
+        guard webPageBlanked else { return }
+        webPageBlanked = false
+        suppressAutoOpenUntil = Date().addingTimeInterval(8)
+        if let u = savedPageURL {
+            webView.load(URLRequest(url: u))
+            NSLog("SXDffle: 关闭内嵌 → 恢复网页 %@", u.absoluteString)
+        }
+        savedPageURL = nil
     }
 
     // MARK: - 前后台 / 内存

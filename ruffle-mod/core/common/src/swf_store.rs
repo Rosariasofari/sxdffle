@@ -205,10 +205,26 @@ pub fn swf_store_stats() -> (u64, u64, u64, u64, u64, u64) {
     )
 }
 
+/// 0.1.16：文件映射窗口（Drop 时删临时文件）。
+struct TempMapped {
+    map: MmapMut,
+    path: PathBuf,
+}
+
+impl Drop for TempMapped {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// 解压目标区域。
 enum Region {
     /// 匿名映射。可以逐出，也可以重放。
     Mapped(MmapMut),
+    /// 0.1.16：匿名 `mmap` 失败（系统内存紧张时返回 ENOMEM，0.1.15 实测 443MB 余量下
+    /// 12MB 窗口映射失败）时的回退：临时文件 + `mmap` 只读回退。文件页可写回、可回收，
+    /// 不占匿名内存；内容只是缓存（读时按需重放），生命周期结束删文件。
+    MappedFile(TempMapped),
     /// `mmap` 失败时的回退：普通堆内存，长度固定（指针稳定），但无法逐出。
     Heap(Box<[u8]>),
     /// 未压缩 SWF（FWS）：数据本来就在 `raw` 里，**再复制一份纯属浪费**。
@@ -221,6 +237,7 @@ impl Region {
     fn ptr(&self) -> *const u8 {
         match self {
             Region::Mapped(m) => m.as_ptr(),
+            Region::MappedFile(t) => t.map.as_ptr(),
             Region::Heap(v) => v.as_ptr(),
             Region::Borrowed(v, off) => unsafe { v.as_ref().as_ref().as_ptr().add(*off) },
         }
@@ -228,7 +245,16 @@ impl Region {
 
     #[inline]
     fn is_mapped(&self) -> bool {
-        matches!(self, Region::Mapped(_))
+        matches!(self, Region::Mapped(_) | Region::MappedFile(_))
+    }
+
+    #[inline]
+    fn map_mut(&self) -> Option<&MmapMut> {
+        match self {
+            Region::Mapped(m) => Some(m),
+            Region::MappedFile(t) => Some(&t.map),
+            _ => None,
+        }
     }
 
     /// 未压缩数据直接借用 `raw`，不占额外内存，也无法逐出。
@@ -304,9 +330,52 @@ impl SwfStore {
                     Region::Mapped(m)
                 }
                 Err(e) => {
-                    // 虚拟地址不够（32 位设备或地址碎片）时退回堆内存。
-                    tracing::warn!("SXDffle: SWF 窗口映射失败（{}），改用堆内存", e);
-                    Region::Heap(vec![0u8; len.max(1)].into_boxed_slice())
+                    // 0.1.16：匿名映射失败（系统内存紧张 → ENOMEM）先试文件映射：
+                    // 文件页可写回/回收，不需要匿名内存；失败才退堆内存。
+                    let mut fallback: Option<Region> = None;
+                    if let Some(dir) = CACHE_DIR.get() {
+                        let seq = RAW_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let path = dir.join(format!("swfwin_{}_{seq}.bin", std::process::id()));
+                        let attempt = (|| -> std::io::Result<MmapMut> {
+                            let f = std::fs::OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .create_new(true)
+                                .open(&path)?;
+                            f.set_len(len.max(1) as u64)?;
+                            // SAFETY: 新建的空文件，长度已设；映射后只通过本结构访问。
+                            let m = unsafe { MmapMut::map_mut(&f)? };
+                            drop(f);
+                            Ok(m)
+                        })();
+                        match attempt {
+                            Ok(m) => {
+                                tracing::warn!(
+                                    "SXDffle: SWF 窗口匿名映射失败（{}），改用文件映射 {}（{} 字节）",
+                                    e,
+                                    path.display(),
+                                    len
+                                );
+                                MAPPED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+                                fallback = Some(Region::MappedFile(TempMapped { map: m, path }));
+                            }
+                            Err(fe) => {
+                                tracing::warn!(
+                                    "SXDffle: SWF 窗口文件映射也失败（{} / {}），改用堆内存",
+                                    e,
+                                    fe
+                                );
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
+                    }
+                    match fallback {
+                        Some(r) => r,
+                        None => {
+                            tracing::warn!("SXDffle: SWF 窗口映射失败（{}），改用堆内存", e);
+                            Region::Heap(vec![0u8; len.max(1)].into_boxed_slice())
+                        }
+                    }
                 }
             }
         };
@@ -477,7 +546,7 @@ impl SwfStore {
             let start = keep.div_ceil(PAGE) * PAGE;
             if start < g.filled {
                 let len = ((g.filled - start) / PAGE) * PAGE;
-                if len > 0 && let Region::Mapped(m) = &self.region {
+                if len > 0 && let Some(m) = self.region.map_mut() {
                     // SAFETY: 区间落在映射内且已页对齐；逐出之后 `filled` 退回
                     // `keep`，在重新解压填回之前不会再读这段旧内容。
                     advise_dontneed_range(m, start, len);
@@ -766,7 +835,7 @@ pub fn region_stats() -> (usize, usize, usize, usize, usize, usize, usize, usize
             total += 1;
             let resident = s.resident_len();
             match &s.region {
-                Region::Mapped(_) => {
+                Region::Mapped(_) | Region::MappedFile(_) => {
                     mn += 1;
                     mb += resident;
                     max_one = max_one.max(resident);

@@ -284,9 +284,13 @@ pub fn verify_method<'gc>(
     }
 
     let mut byte_offset_to_idx = HashMap::new();
-    let mut idx_to_byte_offset = Vec::new();
+    // 0.1.19 M1：验证码容量精确化。原来 `Vec::new()` 逐个 push，Rust 2 倍扩容，
+    // 长期驻留的 VerifiedMethodInfo.parsed_code 会多留 25–50% 容量（启动 22 个 SWF 的
+    // 全部方法都在这里）。先数一遍 Op 个数再 with_capacity。
+    let op_count = byte_info.iter().filter(|i| i.get_op().is_some()).count();
+    let mut idx_to_byte_offset = Vec::with_capacity(op_count);
 
-    let mut verified_code = Vec::new();
+    let mut verified_code = Vec::with_capacity(op_count);
     for (i, info) in byte_info.iter().enumerate() {
         if let Some(op) = info.get_op() {
             byte_offset_to_idx.insert(i, verified_code.len());
@@ -518,6 +522,15 @@ pub fn verify_method<'gc>(
         resolved_param_config,
         jump_targets,
     )?;
+
+    // 0.1.19 M1：optimizer 可能继续 push/扩容；返回前对「≥64KB 且浪费 >25%」的做 shrink，
+    // 避免小方法无意义 realloc。
+    let cap_bytes = verified_code.capacity() * std::mem::size_of::<Op<>>();
+    if verified_code.capacity() > verified_code.len().saturating_mul(5) / 4
+        && cap_bytes >= 64 * 1024
+    {
+        verified_code.shrink_to_fit();
+    }
 
     Ok(VerifiedMethodInfo {
         parsed_code: verified_code,

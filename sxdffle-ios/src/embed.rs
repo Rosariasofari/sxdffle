@@ -886,8 +886,25 @@ fn render_thread(
                     slot_n, slot_b / (1024 * 1024), arr_b / (1024 * 1024), str_n, str_b / (1024 * 1024),
                     mesh_n, mesh_b / (1024 * 1024), pool_n, pool_live / (1024 * 1024)
                 );
-                let bs = crate::alloc_bucket_stats();
-                let total_b: usize = bs.iter().map(|(b, _)| *b).sum();
+                // 0.1.19：监控口径修正 —— 上面的「SWF窗口 存储/映射」「压缩落盘」都是本次会话**累计**
+                // 构造/落盘数（只增不减），下面这行才是当前存活（region_stats / raw_file_stats）。
+                let (rs_total, rs_mn, rs_mb, rs_hn, rs_hb, rs_bn, rs_bb, rs_max) =
+                    ruffle_common::swf_store::region_stats();
+                let (raw_n, raw_b) = ruffle_common::swf_store::raw_file_stats();
+                log::info!(
+                    "SXDffle iOS embed: SWF窗口(活) {}部 · Mapped {}部/驻留{}MB(最大{}MB) · Heap {}部/{}MB · Borrowed {}部/{}MB · 落盘(活) {}份/{}MB",
+                    rs_total,
+                    rs_mn,
+                    rs_mb / (1024 * 1024),
+                    rs_max / (1024 * 1024),
+                    rs_hn,
+                    rs_hb / (1024 * 1024),
+                    rs_bn,
+                    rs_bb / (1024 * 1024),
+                    raw_n,
+                    raw_b / (1024 * 1024)
+                );
+                let bs = crate::alloc_bucket_stats();                let total_b: usize = bs.iter().map(|(b, _)| *b).sum();
                 let parts: Vec<String> = bs
                     .iter()
                     .zip(crate::ALLOC_BUCKET_LABELS)

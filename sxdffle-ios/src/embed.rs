@@ -965,6 +965,18 @@ fn render_thread(
                     smp_total / (1024 * 1024),
                     if smp_parts.is_empty() { "无".to_string() } else { smp_parts.join(" · ") }
                 );
+                // 0.1.23：GC 分配按 Rust 类型 1/512 采样（累计创建，不是存活）。
+                let tt = ruffle_core::gc_type_stats_top(10);
+                if !tt.is_empty() {
+                    let tparts: Vec<String> = tt.iter().map(|(n, c, b)| {
+                        let short = n.rsplit("::").next().unwrap_or(n.as_str());
+                        format!("{} {:.0}万/{:.1}MB", short, *c as f64 / 10000.0, *b as f64 / 1048576.0)
+                    }).collect();
+                    log::info!(
+                        "SXDffle iOS embed: GC类型Top10(1/512采样·累计创建) {}",
+                        tparts.join(" · ")
+                    );
+                }
                 let (s_chunks, s_cache, s_off, s_frames) = ruffle_render_wgpu::draw_stats();
                 let d_frames = s_frames.saturating_sub(prev_stats.3);
                 if d_frames > 0 {
@@ -1139,11 +1151,12 @@ fn render_thread(
                 let (c, _) = p.gc_stats();
                 if loading || c > 1_500_000 {
                     let (b, a) = p.pump_gc(200_000.0);
+                    let ph = p.gc_phase();
                     pump_batches += 1;
                     if pump_batches % 8 == 1 {
                         log::info!(
-                            "SXDffle iOS embed: GC 泵 {} → {} 个对象（加载中={} · RSS {}MB 可用 {}MB）",
-                            b, a, loading, rss_mb(), avail_mb()
+                            "SXDffle iOS embed: GC 泵 {} → {} 个对象（加载中={} · 阶段 {} · RSS {}MB 可用 {}MB）",
+                            b, a, loading, ph, rss_mb(), avail_mb()
                         );
                     }
                 }

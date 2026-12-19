@@ -162,3 +162,8 @@ pub fn swf_load_stats() -> (usize, usize, usize) {
 pub fn abc_code_freed_bytes() -> usize {
     crate::avm2::verify::freed_code_bytes()
 }
+
+/// 0.1.23：GC 分配按 Rust 类型 1/512 采样（累计创建次数/字节，估算）。
+pub fn gc_type_stats_top(n: usize) -> Vec<(String, u64, u64)> {
+    gc_arena::type_stats::snapshot_top(n)
+}

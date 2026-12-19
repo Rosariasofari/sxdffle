@@ -5,6 +5,8 @@ extern crate std;
 
 extern crate alloc;
 
+pub mod type_stats;
+
 pub mod arena;
 pub mod barrier;
 pub mod zst_cache;

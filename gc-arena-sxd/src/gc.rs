@@ -88,6 +88,7 @@ impl<'gc, T: ?Sized + 'gc> Borrow<T> for Gc<'gc, T> {
 impl<'gc, T: Collect<'gc> + 'gc> Gc<'gc, T> {
     #[inline]
     pub fn new(mc: &Mutation<'gc>, t: T) -> Gc<'gc, T> {
+        crate::type_stats::sample::<T>();
         Gc {
             ptr: mc.allocate(t),
             _invariant: PhantomData,

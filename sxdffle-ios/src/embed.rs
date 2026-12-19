@@ -94,6 +94,59 @@ fn avail_mb() -> u64 {
     }
 }
 
+/// 内核口径的 phys_footprint（MB）—— Jetsam 就是按这个数杀进程的。
+/// 返回 (phys_footprint, internal, compressed)；非 iOS 全 0。
+fn footprint_mb() -> (u64, u64, u64) {
+    #[cfg(target_os = "ios")]
+    unsafe {
+        #[repr(C)]
+        struct TaskVmInfoHead {
+            virtual_size: u64,
+            region_count: i32,
+            page_size: i32,
+            resident_size: u64,
+            resident_size_peak: u64,
+            device: u64,
+            device_peak: u64,
+            internal: u64,
+            internal_peak: u64,
+            external: u64,
+            external_peak: u64,
+            reusable: u64,
+            reusable_peak: u64,
+            purgeable_volatile_pmap: u64,
+            purgeable_volatile_resident: u64,
+            purgeable_volatile_virtual: u64,
+            compressed: u64,
+            compressed_peak: u64,
+            compressed_lifetime: u64,
+            phys_footprint: u64,
+        }
+        let mut info: TaskVmInfoHead = std::mem::zeroed();
+        let mut count: libc::mach_msg_type_number_t =
+            (std::mem::size_of::<TaskVmInfoHead>() / 4) as libc::mach_msg_type_number_t;
+        let kr = libc::task_info(
+            libc::mach_task_self(),
+            22, // TASK_VM_INFO
+            &mut info as *mut _ as libc::task_info_t,
+            &mut count,
+        );
+        if kr == 0 {
+            (
+                info.phys_footprint / (1024 * 1024),
+                info.internal / (1024 * 1024),
+                info.compressed / (1024 * 1024),
+            )
+        } else {
+            (0, 0, 0)
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        (0, 0, 0)
+    }
+}
+
 /// mimalloc v3 选项编号（与 Android GPU 线一致；libmimalloc-sys 0.1.49 内置 v3）。
 mod mi_opt {
     pub const PURGE_DELAY: i32 = 15;
@@ -787,14 +840,27 @@ fn render_thread(
                 let (pool_n, _pool_trim, _pool_trim_b) =
                     ruffle_render_wgpu::texture_pool_stats();
                 let pool_live = ruffle_render_wgpu::texture_pool_live_bytes();
+                let (fp, fp_internal, fp_compressed) = footprint_mb();
                 log::info!(
-                    "SXDffle iOS embed: 内存采样(监控) RSS {}MB 可用 {}MB · GC堆 {}MB/{}万对象 · slab {}MB · SWF窗口 存储{} 映射{}MB 重放{}次/{}ms 逐出{}次/{}MB · 压缩落盘 {}部/{}MB · 位图 {}个/{}MB · GPU纹理 {}个/{}MB · 槽位 {}个/{}MB · 数组 {}MB · 字符串 {}个/{}MB · mesh {}个/{}MB · 纹理池 {}个/{}MB",
-                    rss_mb(), avail_mb(), heap_live_mb, heap_objs / 10_000, ruffle_core::Player::gc_slab_bytes() / (1024 * 1024),
+                    "SXDffle iOS embed: 内存采样(监控) RSS {}MB 可用 {}MB · footprint {}MB(内核内 {}MB/压缩 {}MB) · GC堆 {}MB/{}万对象 · slab {}MB · SWF窗口 存储{} 映射{}MB 重放{}次/{}ms 逐出{}次/{}MB · 压缩落盘 {}部/{}MB · 位图 {}个/{}MB · GPU纹理 {}个/{}MB · 槽位 {}个/{}MB · 数组 {}MB · 字符串 {}个/{}MB · mesh {}个/{}MB · 纹理池 {}个/{}MB",
+                    rss_mb(), avail_mb(), fp, fp_internal, fp_compressed, heap_live_mb, heap_objs / 10_000, ruffle_core::Player::gc_slab_bytes() / (1024 * 1024),
                     st_n, st_map / (1024 * 1024), st_replay, st_us / 1000,
                     st_evict, st_evict_b / (1024 * 1024),
                     pf, pb / (1024 * 1024), bm_n, bm_b / (1024 * 1024), tex_count, tex_bytes / (1024 * 1024),
                     slot_n, slot_b / (1024 * 1024), arr_b / (1024 * 1024), str_n, str_b / (1024 * 1024),
                     mesh_n, mesh_b / (1024 * 1024), pool_n, pool_live / (1024 * 1024)
+                );
+                let bs = crate::alloc_bucket_stats();
+                let total_b: usize = bs.iter().map(|(b, _)| *b).sum();
+                let parts: Vec<String> = bs
+                    .iter()
+                    .zip(crate::ALLOC_BUCKET_LABELS)
+                    .map(|((b, n), label)| format!("{} {}MB/{}", label, b / (1024 * 1024), n))
+                    .collect();
+                log::info!(
+                    "SXDffle iOS embed: 分配器存活 {}MB · {}",
+                    total_b / (1024 * 1024),
+                    parts.join(" · ")
                 );
             }
         })

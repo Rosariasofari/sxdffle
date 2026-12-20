@@ -1130,6 +1130,14 @@ fn render_thread(
     let mut last_low_warn = Instant::now() - Duration::from_secs(30);
     let mut last_mi_collect = Instant::now() - Duration::from_secs(15);
     let mut last_cold_tex = Instant::now() - Duration::from_secs(10);
+    // 0.1.31：移植 Android 207 最终形态 —— sched 时间预算 + 结果驱动 GC 泵
+    let mut sched = crate::sched::Sched::new();
+    let mut gc_pump_dry: u32 = 0;
+    let mut gc_pump_floor: usize = 1_500_000;
+    let mut gc_no_progress: u32 = 0;
+    let mut gc_pump_batches: u64 = 0;
+    let mut last_tick_us: u64 = 0;
+    let mut last_render_us: u64 = 0;
 
     loop {
         // 6a. 排空消息队列
@@ -1192,7 +1200,9 @@ fn render_thread(
         {
             last_frame = now;
             let mut p = player.lock().unwrap();
+            let t_tick = Instant::now();
             p.tick(FloatDuration::from_millis(dt_ms));
+            last_tick_us = t_tick.elapsed().as_micros() as u64;
             next_frame = now + p.time_til_next_frame();
 
             // 0.1.13：**回退 0.1.12 的错误 GC 改造**（0.1.12 卡死根因）——
@@ -1203,26 +1213,68 @@ fn render_thread(
             //     nextDrawable 开始返回 nil → 「Couldn't acquire surface texture: Timeout」
             //     1738 次、画面冻结（用户看到卡加载页）。
             //   · 恢复 0.1.11 已验证有效的策略：250ms 泵 + >300 万/8s 整堆兜底。
-            // 0.1.30（0.1.28 分析）：**删掉 250ms 的 GC 泵**。
-            // 0.1.28 1600×900 场 GC 时间 20.5s/113.6s=18.1%：GC 次数/秒两场一样(109 vs 112)，
-            // 差在每次调用债务多(1.67ms vs 0.58ms)。债务量对平 → +8.03s(69%) 来自 pump_gc 的
-            // adjust_debt(200_000)：闸门 loading||c>1.5M 在 1600×900（帧快→分配多）几乎常开，
-            // 208 次×20万=4160万单位（0.1.26 只有 88 次）。pacing 已 DEFAULT → collect_debt 每
-            // update 自动跑，不需要再人工加债。0.1.29 实测 GC 时间仍 9217ms/74s=12.4%。
-                        // 0.1.25/0.1.26：**删掉对象数触发的整堆 GC**。0.1.24（Pacing::DEFAULT）实测：
-            // 对象 1.5M↔3.0M 的锯齿是正常的增量周期（峰值≈2.05N 正是默认 pacing 的设计值）。
-            // 旧规则在 >3.0M 时又 force_full_gc → 5 次整堆 919/6110/5697/2827/1815ms，
-            // 其中两次 5–6 秒：从 Mark 中启动 Stop::Full 会把本轮做完后再完整跑一轮。
-            // 默认 pacing 已能自己完成回收 → 让增量跑，只在真正失控时兜底。
+            // 0.1.31：移植 Android 0.261218 「207 策略」的最终形态（见 Android继承审计.md）：
+            //   · sched.rs 时间预算（帧工作×15%，200µs–4ms）+ GC 单价 EWMA → 每帧按预算反算切片
+            //   · 结果驱动泵：loading 或 上一批有回收(dry<2) 才泵；空转2次 → floor=c+20万；loading 回 150 万
+            //   · 连续 8 轮无进展且 c>200万 → 补一次整堆
+            //   · 20s / >300 万 → 整堆兜底（只在 GC 睡着时做，免得 Stop::Full 连跑两轮）
+            // 0.1.30 删泵后 GC 时间 6.8% 但对象 136万→274万；Android 0.261208 的同一笔账。
+            sched.begin_frame(last_tick_us + last_render_us);
+            let pump_loading = ruffle_core::sxd_watch::preload_depth() > 0;
+            if pump_loading {
+                gc_pump_dry = 0;
+                if gc_pump_floor > 1_500_000 {
+                    gc_pump_floor = 1_500_000;
+                }
+            }
+            {
+                let (c, _) = p.gc_stats();
+                let want = (pump_loading || gc_pump_dry < 2) && c > gc_pump_floor;
+                if want {
+                    let slice = sched.gc_slice_objs(2_000);
+                    let tp = Instant::now();
+                    let (b, a) = p.pump_gc(slice);
+                    let us = tp.elapsed().as_micros().max(1) as u64;
+                    sched.report_gc(slice as usize, us);
+                    gc_pump_batches += 1;
+                    if a < b {
+                        gc_pump_dry = 0;
+                        gc_no_progress = 0;
+                    } else {
+                        gc_pump_dry += 1;
+                        gc_no_progress += 1;
+                        if gc_pump_dry >= 2 {
+                            gc_pump_floor = c + 200_000;
+                        }
+                    }
+                    if gc_pump_batches % 8 == 1 {
+                        log::info!(
+                            "SXDffle iOS embed: GC 泵 {} → {} 个对象（切片 {:.0} 对象 · {}µs · 单价 {}ns/对象 · dry {} · floor {} · RSS {}MB 可用 {}MB）",
+                            b, a, slice, us, sched.gc_ns_per_obj(), gc_pump_dry, gc_pump_floor, rss_mb(), avail_mb()
+                        );
+                    }
+                    if gc_no_progress >= 8 && c > 2_000_000 {
+                        gc_no_progress = 0;
+                        last_full_gc = now;
+                        let t1 = Instant::now();
+                        let (b2, a2) = p.force_full_gc();
+                        log::info!(
+                            "SXDffle iOS embed: 整堆 GC·8轮无进展 {} → {} 个对象（{}ms）",
+                            b2, a2, t1.elapsed().as_millis()
+                        );
+                    }
+                }
+            }
+            // 20s / >300 万（Android 207 的常态整堆兜底）
             {
                 let (c, _) = p.gc_stats();
                 let since_full = now.duration_since(last_full_gc);
-                if c > 5_000_000 && since_full >= Duration::from_secs(5) {
+                if c > 3_000_000 && since_full >= Duration::from_secs(20) && p.gc_phase() == 0 {
                     last_full_gc = now;
                     let t1 = Instant::now();
                     let (b, a) = p.force_full_gc();
                     log::info!(
-                        "SXDffle iOS embed: 整堆 GC·应急 {} → {} 个对象（{}ms · RSS {}MB 可用 {}MB）",
+                        "SXDffle iOS embed: 整堆 GC(20s/>3M) {} → {} 个对象（{}ms · RSS {}MB 可用 {}MB）",
                         b, a, t1.elapsed().as_millis(), rss_mb(), avail_mb()
                     );
                 }
@@ -1236,6 +1288,7 @@ fn render_thread(
                 last_logic_frames = logic_frames_now;
                 let t0 = Instant::now();
                 p.render();
+                last_render_us = t0.elapsed().as_micros() as u64;
                 frames.fetch_add(1, Ordering::Relaxed);
                 last_present = Instant::now();
                 if first_render {
@@ -1510,7 +1563,9 @@ fn handle_msg(
             let rss0 = rss_mb();
             let mut p = player.lock().unwrap();
             let (before, _) = p.gc_stats();
-            let (_b, after) = p.force_full_gc();
+            // 0.1.31：Android 0.261218 —— TrimMemory 只 force_gc()（把已有债务跑掉），不整堆
+            p.force_gc();
+            let after = p.gc_stats().0;
             let swept = p.sweep_dead_movies();
             drop(p);
             // 0.1.2：把 mimalloc 手里完全空闲的页立刻还给系统（Android GPU 线同款）

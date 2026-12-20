@@ -5,6 +5,7 @@
 //!   set_stage_size / set_render_paused / trim_memory / external_call。
 
 mod embed;
+mod sched;
 mod navigator;
 mod trace;
 mod ui;

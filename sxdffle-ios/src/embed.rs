@@ -1010,6 +1010,18 @@ fn render_thread(
                         rb_bytes / (1024 * 1024), rb_cnt, pr
                     );
                 }
+                // 0.1.30 M0：纹理池/账本口径（texture-budget 报告 M0）——99MB GPU 里各占多少。
+                {
+                    let (pool_hits, pool_returns, pool_bytes) = ruffle_render_wgpu::bitmap_pool_stats();
+                    let (ch_n, ch_b, fr_n, fr_b) = ruffle_render_wgpu::texture_churn_stats();
+                    let used = ruffle_render_wgpu::texture_used_count();
+                    let (_art_n, art_b, _art_saved) = ruffle_core::bitmap::bitmap_data::art_texture_stats();
+                    log::info!(
+                        "SXDffle iOS embed: 纹理池 命中{} 归还{} 占{}MB · churn 建{}/{}MB 删{}/{}MB · 在用{}张 · art {}MB",
+                        pool_hits, pool_returns, pool_bytes / (1024 * 1024),
+                        ch_n, ch_b / (1024 * 1024), fr_n, fr_b / (1024 * 1024), used, art_b / (1024 * 1024)
+                    );
+                }
                 let (s_chunks, s_cache, s_off, s_frames) = ruffle_render_wgpu::draw_stats();
                 let d_frames = s_frames.saturating_sub(prev_stats.3);
                 if d_frames > 0 {
@@ -1110,7 +1122,6 @@ fn render_thread(
     };
     let mut stop_at: Option<Instant> = None;
     // 0.1.2：加载期 GC 泵 / 整堆兜底 / 内存采样（对齐 Android GPU 线）
-    let mut last_gc_pump = Instant::now() - Duration::from_millis(500);
     let mut last_full_gc = Instant::now();
     let mut last_mem_log = Instant::now();
     let mut last_maint = Instant::now() - Duration::from_secs(1);
@@ -1119,7 +1130,6 @@ fn render_thread(
     let mut last_low_warn = Instant::now() - Duration::from_secs(30);
     let mut last_mi_collect = Instant::now() - Duration::from_secs(15);
     let mut last_cold_tex = Instant::now() - Duration::from_secs(10);
-    let mut pump_batches: u64 = 0;
 
     loop {
         // 6a. 排空消息队列
@@ -1193,22 +1203,12 @@ fn render_thread(
             //     nextDrawable 开始返回 nil → 「Couldn't acquire surface texture: Timeout」
             //     1738 次、画面冻结（用户看到卡加载页）。
             //   · 恢复 0.1.11 已验证有效的策略：250ms 泵 + >300 万/8s 整堆兜底。
-            let loading = ruffle_core::sxd_watch::preload_depth() > 0;
-            if now.duration_since(last_gc_pump) >= Duration::from_millis(250) {
-                last_gc_pump = now;
-                let (c, _) = p.gc_stats();
-                if loading || c > 1_500_000 {
-                    let (b, a) = p.pump_gc(200_000.0);
-                    let ph = p.gc_phase();
-                    pump_batches += 1;
-                    if pump_batches % 8 == 1 {
-                        log::info!(
-                            "SXDffle iOS embed: GC 泵 {} → {} 个对象（加载中={} · 阶段 {} · RSS {}MB 可用 {}MB）",
-                            b, a, loading, ph, rss_mb(), avail_mb()
-                        );
-                    }
-                }
-            }
+            // 0.1.30（0.1.28 分析）：**删掉 250ms 的 GC 泵**。
+            // 0.1.28 1600×900 场 GC 时间 20.5s/113.6s=18.1%：GC 次数/秒两场一样(109 vs 112)，
+            // 差在每次调用债务多(1.67ms vs 0.58ms)。债务量对平 → +8.03s(69%) 来自 pump_gc 的
+            // adjust_debt(200_000)：闸门 loading||c>1.5M 在 1600×900（帧快→分配多）几乎常开，
+            // 208 次×20万=4160万单位（0.1.26 只有 88 次）。pacing 已 DEFAULT → collect_debt 每
+            // update 自动跑，不需要再人工加债。0.1.29 实测 GC 时间仍 9217ms/74s=12.4%。
                         // 0.1.25/0.1.26：**删掉对象数触发的整堆 GC**。0.1.24（Pacing::DEFAULT）实测：
             // 对象 1.5M↔3.0M 的锯齿是正常的增量周期（峰值≈2.05N 正是默认 pacing 的设计值）。
             // 旧规则在 >3.0M 时又 force_full_gc → 5 次整堆 919/6110/5697/2827/1815ms，

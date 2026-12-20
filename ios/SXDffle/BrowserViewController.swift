@@ -513,6 +513,13 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
             cf.origin.y = frame.minY + 6
             close.frame = cf
         }
+        if let map = embedMapButton {
+            map.sizeToFit()
+            var mf = map.frame
+            mf.origin.x = frame.maxX - mf.width - 6
+            mf.origin.y = frame.minY + 6
+            map.frame = mf
+        }
     }
 
     // MARK: - 0.1.27 画面映射（移植 Android EmbedFlashView / BrowserActivity 的映射层）
@@ -561,6 +568,9 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     }
 
     private func applyStageSize(_ w: Int, _ h: Int) {
+        let curW = UserDefaults.standard.integer(forKey: "stage_w")
+        let curH = UserDefaults.standard.integer(forKey: "stage_h")
+        if curW == w && curH == h { return }   // 0.1.28 S5：选同一档不无谓关内嵌
         UserDefaults.standard.set(w, forKey: "stage_w")
         UserDefaults.standard.set(h, forKey: "stage_h")
         NSLog("SXDffle: 渲染分辨率 → %d×%d", w, h)

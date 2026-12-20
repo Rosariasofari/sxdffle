@@ -31,6 +31,9 @@ final class FlashEmbedView: UIView {
     private var panX: CGFloat = 0
     private var panY: CGFloat = 0
     var locked: Bool = false
+    private var hasCustomStage = false
+    /// 0.1.28：锁定模式只认一根主触摸（Android 只认第一根指）
+    private weak var lockedTouch: UITouch?
 
     /// 引擎视口像素尺寸：启动后不再改变（Android 类注释第 1 条）
     private var surfaceW: CGFloat = 0
@@ -51,6 +54,7 @@ final class FlashEmbedView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
+        clipsToBounds = true   // 0.1.28 S3：缩放后的 sublayer 不溢出 embed 矩形
         isMultipleTouchEnabled = true
         metalLayer.contentsScale = UIScreen.main.scale
         metalLayer.isHidden = true
@@ -93,6 +97,7 @@ final class FlashEmbedView: UIView {
         let sw = UserDefaults.standard.integer(forKey: "stage_w")
         let sh = UserDefaults.standard.integer(forKey: "stage_h")
         if sw > 0 && sh > 0 {
+            hasCustomStage = true
             // 0.1.27：自定义渲染分辨率 —— 物理（像素）尺寸 = 目标分辨率，vpScale = 1.0（NoScale）。
             // 引擎的 Stage.stageWidth 就是 sw；显示时再由 applyTransform 等比缩进容器。
             surfaceW = CGFloat(sw)
@@ -104,11 +109,14 @@ final class FlashEmbedView: UIView {
             surfaceH = max(1, bounds.height * scale)
         }
         let pts = surfacePointSize()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         metalLayer.contentsScale = vpScale
         metalLayer.bounds = CGRect(origin: .zero, size: pts)
         metalLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
         metalLayer.drawableSize = CGSize(width: surfaceW, height: surfaceH)
         metalLayer.isHidden = false
+        CATransaction.commit()
         applyTransform()
         NSLog("SXDffle: embed start %ux%u vpScale=%.1f pts=%.0fx%.0f stage=%dx%d",
               UInt32(surfaceW), UInt32(surfaceH), vpScale, pts.width, pts.height, sw, sh)
@@ -167,7 +175,9 @@ final class FlashEmbedView: UIView {
         let boxW = pts.width * c + pts.height * s
         let boxH = pts.width * s + pts.height * c
         if boxW <= 0 || boxH <= 0 { return 1 }
-        let fill = cw > ch
+        // 0.1.28（审阅 B4b）：自动分辨率下设备旋转会改容器朝向、但 surface 方向没变（引擎分辨率恒定）。
+        // 只有表面与容器同为横向（或自定义 stage）才铺满，否则完整显示，避免旋屏后放大 2.17× 裁掉大半。
+        let fill = cw > ch && (hasCustomStage || pts.width > pts.height)
         let base = fill ? max(cw / boxW, ch / boxH) : min(cw / boxW, ch / boxH)
         return base * zoom
     }
@@ -178,14 +188,21 @@ final class FlashEmbedView: UIView {
         if cw <= 0 || ch <= 0 { return }
         let scale = displayScale()
         let pts = surfacePointSize()
-        let shownW = pts.width * scale, shownH = pts.height * scale
+        let rad0 = Double(rotationDeg) * .pi / 180
+        let c0 = CGFloat(abs(cos(rad0))), s0 = CGFloat(abs(sin(rad0)))
+        // 0.1.28（审阅 S2）：用旋转后的包围盒钳 pan（Android 公式在 90/270° 时算错）
+        let shownW = (pts.width * c0 + pts.height * s0) * scale
+        let shownH = (pts.width * s0 + pts.height * c0) * scale
         let maxX = max(0, (shownW - cw) / 2) + cw * 0.25
         let maxY = max(0, (shownH - ch) / 2) + ch * 0.25
         panX = min(max(panX, -maxX), maxX)
         panY = min(max(panY, -maxY), maxY)
         let rad = CGFloat(Double(rotationDeg) * .pi / 180)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)   // 0.1.28 B3：独立 CAMetalLayer 默认有 0.25s 隐式动画 → 跟手迟滞 & 点不准
         metalLayer.setAffineTransform(CGAffineTransform(rotationAngle: rad).scaledBy(x: scale, y: scale))
         metalLayer.position = CGPoint(x: bounds.midX + panX, y: bounds.midY + panY)
+        CATransaction.commit()
     }
 
     /// 容器坐标（UIKit 点）→ 引擎视口像素坐标。顺序与 applyTransform 相反。
@@ -282,7 +299,9 @@ final class FlashEmbedView: UIView {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard started else { return }
         if locked {
-            if let t = touches.first { sendTouch(.down, t.location(in: self)) }
+            guard lockedTouch == nil, let t = touches.first else { return }
+            lockedTouch = t
+            sendTouch(.down, t.location(in: self))
             return
         }
         let active = activeTouches(event)
@@ -317,16 +336,19 @@ final class FlashEmbedView: UIView {
         guard let t = touches.first else { return }
         let p = t.location(in: self)
         if locked {
-            if (event?.allTouches?.count ?? 1) < 2 { sendTouch(.move, p) }
+            guard let lt = lockedTouch, touches.contains(lt) else { return }
+            sendTouch(.move, lt.location(in: self))
             return
         }
         let active = activeTouches(event)
         if multiTouch {
-            if active.count >= 2 && pinchStartDistance > 0 {
+            if active.count >= 2 {
                 let ps = active.prefix(2).map { $0.location(in: self) }
                 if ps.count == 2 {
                     let d = CGFloat(hypot(Double(ps[0].x - ps[1].x), Double(ps[0].y - ps[1].y)))
-                    setZoom(pinchStartZoom * d / pinchStartDistance)
+                    // 0.1.28 S1：捏合中抬起一指后再放回 → 重新锚定，否则直到全抬都不能再缩放
+                    if pinchStartDistance <= 0 { pinchStartDistance = d; pinchStartZoom = zoom }
+                    else if d > 0 { setZoom(pinchStartZoom * d / pinchStartDistance) }
                 }
             }
             return
@@ -350,7 +372,9 @@ final class FlashEmbedView: UIView {
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard started else { return }
         if locked {
-            if let t = touches.first { sendTouch(.up, t.location(in: self)) }
+            guard let t = lockedTouch, touches.contains(t) else { return }
+            sendTouch(.up, t.location(in: self))
+            lockedTouch = nil
             return
         }
         let active = activeTouches(event)
@@ -375,6 +399,11 @@ final class FlashEmbedView: UIView {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard started else { return }
+        if locked {
+            if let t = lockedTouch, touches.contains(t) { sendTouch(.up, t.location(in: self)) }
+            lockedTouch = nil
+            return
+        }
         cancelLongPress()
         pinchStartDistance = 0
         if gripMode, let t = touches.first { sendTouch(.up, t.location(in: self)) }

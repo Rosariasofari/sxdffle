@@ -979,6 +979,37 @@ fn render_thread(
                         tparts.join(" · ")
                     );
                 }
+
+                // 0.1.29：把 Android 早就有、iOS 从未打印的诊断接进 5 秒采样：
+                // GC 对象尺寸直方图 / slab 占用 / 容器缩容 / 位图 CPU 释放 / 像素读取次数。
+                {
+                    let (hist, labels) = ruffle_core::Player::gc_size_histogram();
+                    let hp: Vec<String> = labels.iter().zip(hist.iter())
+                        .filter(|(_, n)| **n > 0)
+                        .map(|(l, n)| format!("{} {}", l, n))
+                        .collect();
+                    log::info!("SXDffle iOS embed: GC对象尺寸 {}", hp.join(" · "));
+                }
+                {
+                    let (occ, occ_bytes, occ_live) = ruffle_core::Player::slab_occupancy();
+                    log::info!(
+                        "SXDffle iOS embed: slab占用 [{} {} {} {} {}] · {}MB 活{}对象",
+                        occ[0], occ[1], occ[2], occ[3], occ[4],
+                        occ_bytes / (1024 * 1024), occ_live
+                    );
+                }
+                {
+                    let (sh_bytes, sh_cnt, sh_calls) = ruffle_core::avm2_shrink_stats();
+                    let (cp_bytes, cp_cnt) = ruffle_core::Player::cpu_pixels_freed();
+                    let (rb_bytes, rb_cnt) = ruffle_core::Player::rebuildable_bitmaps();
+                    let pr = ruffle_core::bitmap_pixel_reads();
+                    log::info!(
+                        "SXDffle iOS embed: 容器缩容 {}MB/{}次/{}调用 · CPU像素已释放 {}MB/{}张 · 可重建 {}MB/{}张 · 像素被读 {}次",
+                        sh_bytes / (1024 * 1024), sh_cnt, sh_calls,
+                        cp_bytes / (1024 * 1024), cp_cnt,
+                        rb_bytes / (1024 * 1024), rb_cnt, pr
+                    );
+                }
                 let (s_chunks, s_cache, s_off, s_frames) = ruffle_render_wgpu::draw_stats();
                 let d_frames = s_frames.saturating_sub(prev_stats.3);
                 if d_frames > 0 {
@@ -1083,6 +1114,7 @@ fn render_thread(
     let mut last_full_gc = Instant::now();
     let mut last_mem_log = Instant::now();
     let mut last_maint = Instant::now() - Duration::from_secs(1);
+    let mut last_diag = Instant::now() - Duration::from_secs(30);
     let mut last_low_fallback = Instant::now() - Duration::from_secs(8);
     let mut last_low_warn = Instant::now() - Duration::from_secs(30);
     let mut last_mi_collect = Instant::now() - Duration::from_secs(15);
@@ -1298,6 +1330,16 @@ fn render_thread(
                 // 默认 pacing 下增量 GC 一直在收，不需要这里再整堆。
             }
             let (objs, _) = p.gc_stats();
+            // 0.1.29：每 30 秒（需要 Player 锁）打一次 已unload库数 + 域盘点 Top8
+            if now.duration_since(last_diag) >= Duration::from_secs(30) {
+                last_diag = now;
+                let un = p.unloaded_movie_count_now();
+                let ds = p.domain_stats(8);
+                let dparts: Vec<String> = ds.iter().map(|(n, cls, chars, rel)| {
+                    format!("{} 类{} 角色{}{}", n, cls, chars, if *rel { " 释放" } else { "" })
+                }).collect();
+                log::info!("SXDffle iOS embed: 域盘点 unloaded库={} · Top8: {}", un, dparts.join(" · "));
+            }
             if en + pn + tn + wn + xn + cold_n > 0 || did_fallback {
                 log::info!(
                     "SXDffle iOS embed: 内存维护 逐出窗口 {}部/{}MB · 摘库 {}部/{}MB · 纹理淘汰 {}张（仍持 {} 张，预算 {}MB）· 冷淘汰({}) {}张 仍持 {} 张 · 低可用兜底(窗口 {}部/{}MB · 纹理 {}张 仍持 {} 张) · GC {} 对象 · RSS {}MB 可用 {}MB",
